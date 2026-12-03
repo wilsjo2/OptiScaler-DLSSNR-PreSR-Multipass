@@ -5,42 +5,46 @@
 auto DlssNr_Dx12::State::FinishedPictureResetCommandList(ID3D12CommandList* cmd) -> void
 {
     std::lock_guard<std::recursive_mutex> lock(mutex);
-    lifetime.ResetRecording(cmd);
-    deferredSr.lifetime.ResetRecording(cmd);
-    denoiseFirst.lifetime.ResetRecording(cmd);
+    auto* identity = DlssNr::Detail::ActiveResetBatchIdentity();
+    if (!identity)
+    {
+        ID3D12CommandList* real = nullptr;
+        identity = Util::CheckForRealObject(__FUNCTION__, cmd, (IUnknown**) &real) ? real : cmd;
+    }
+    lifetime.ResetRecording(identity);
+    deferredSr.lifetime.ResetRecording(identity);
+    denoiseFirst.lifetime.ResetRecording(identity);
     if (denoiseFirst.denoiseTime)
-        denoiseFirst.denoiseTime->ResetRecording(cmd);
+        denoiseFirst.denoiseTime->ResetRecording(identity);
     if (denoiseFirst.enlargeTime)
-        denoiseFirst.enlargeTime->ResetRecording(cmd);
-    captureFrames.ResetRecording(cmd);
+        denoiseFirst.enlargeTime->ResetRecording(identity);
+    captureFrames.ResetRecording(identity);
     if (enlarger)
-        enlarger->lifetime.ResetRecording(cmd);
+        enlarger->lifetime.ResetRecording(identity);
     for (auto& old : retiredEnlargers)
-        old->lifetime.ResetRecording(cmd);
+        old->lifetime.ResetRecording(identity);
     CollectEnlargers();
-    ID3D12CommandList* real = nullptr;
-    auto* identity = Util::CheckForRealObject(__FUNCTION__, cmd, (IUnknown**) &real) ? real : cmd;
     if (enlarger && !enlarger->submitted && enlarger->creation == identity)
     {
         enlarger->failed = true;
         enlargementStatus = "DLSS enlargement initialization was discarded; use Retry.";
     }
     for (auto& model : nr.models)
-        model.ResetRecording(cmd);
-    if (inputHold.captureCommands == cmd)
+        model.ResetRecording(identity);
+    if (inputHold.captureCommands == identity || inputHold.captureCommands == cmd)
     {
         inputHold.active = false; // recording was discarded before submission
         inputHold.captureCommands = nullptr;
         nr.heldActive = false;
     }
     if (gpuTime)
-        gpuTime->ResetRecording(cmd);
+        gpuTime->ResetRecording(identity);
     if (ngxTime)
-        ngxTime->ResetRecording(cmd);
+        ngxTime->ResetRecording(identity);
     if (!late.tracking.load())
         return;
     for (auto& slot : late.slots)
-        if (slot.pending && !slot.submitted && slot.producer == cmd)
+        if (slot.pending && !slot.submitted && (slot.producer == identity || slot.producer == cmd))
         {
             slot.pending = false;
             slot.done = slot.ready - 1; // discarded recording: no GPU signal was promised
@@ -85,54 +89,75 @@ auto DlssNr_Dx12::State::FinishedPictureSubmitted(ID3D12CommandQueue* queue, UIN
     lifetime.Submitted(queue, count, lists);
     deferredSr.lifetime.Submitted(queue, count, lists);
     denoiseFirst.lifetime.Submitted(queue, count, lists);
-    if (denoiseFirst.denoiseTime)
-        denoiseFirst.denoiseTime->Submitted(queue, count, lists);
-    if (denoiseFirst.enlargeTime)
-        denoiseFirst.enlargeTime->Submitted(queue, count, lists);
     captureFrames.Submitted(queue, count, lists);
     if (enlarger)
         enlarger->lifetime.Submitted(queue, count, lists);
     for (auto& old : retiredEnlargers)
         old->lifetime.Submitted(queue, count, lists);
+    for (auto& model : nr.models)
+        model.Submitted(queue, count, lists);
     CollectEnlargers();
+
+    ID3D12CommandQueue* realQueue = nullptr;
+    ID3D12CommandList* const* realLists = nullptr;
+    UINT realCount = 0;
+    const bool hasBatch = DlssNr::Detail::ActiveSubmitBatchInfo(realQueue, realLists, realCount);
+    ID3D12CommandList* const* matchLists = hasBatch ? realLists : lists;
+    const UINT matchCount = hasBatch ? realCount : count;
+    if (!hasBatch)
+    {
+        ID3D12CommandQueue* rq = nullptr;
+        realQueue = Util::CheckForRealObject(__FUNCTION__, queue, (IUnknown**) &rq) ? rq : queue;
+    }
+
+    ID3D12Fence* sharedFence = nullptr;
+    UINT64 sharedValue = 0;
+    const bool hasSharedSignal = DlssNr::Detail::ActiveSubmitBatchSignal(sharedFence, sharedValue);
+
+    if (denoiseFirst.denoiseTime)
+        denoiseFirst.denoiseTime->Submitted(queue, matchCount, matchLists, hasSharedSignal ? sharedFence : nullptr,
+                                            sharedValue);
+    if (denoiseFirst.enlargeTime)
+        denoiseFirst.enlargeTime->Submitted(queue, matchCount, matchLists, hasSharedSignal ? sharedFence : nullptr,
+                                            sharedValue);
     if (enlarger && !enlarger->submitted)
     {
-        ID3D12CommandQueue* real = nullptr;
-        auto* identity = Util::CheckForRealObject(__FUNCTION__, queue, (IUnknown**) &real) ? real : queue;
-        for (UINT i = 0; i < count; ++i)
+        for (UINT i = 0; i < matchCount; ++i)
         {
-            ID3D12CommandList* realList = nullptr;
-            auto* list = Util::CheckForRealObject(__FUNCTION__, lists[i], (IUnknown**) &realList) ? realList : lists[i];
+            ID3D12CommandList* list = matchLists[i];
+            if (!hasBatch)
+            {
+                ID3D12CommandList* realList = nullptr;
+                if (Util::CheckForRealObject(__FUNCTION__, list, (IUnknown**) &realList))
+                    list = realList;
+            }
             if (list == enlarger->creation)
             {
-                enlarger->queue = identity;
+                enlarger->queue = realQueue;
                 enlarger->submitted = true;
-                LOG_INFO("NR DLSS enlargement initialization submitted on producer queue {}", (void*) identity);
+                LOG_INFO("NR DLSS enlargement initialization submitted on producer queue {}", (void*) realQueue);
             }
         }
     }
-    for (auto& model : nr.models)
-        model.Submitted(queue, count, lists);
-    for (UINT i = 0; i < count; ++i)
-        if (lists[i] == inputHold.captureCommands)
-            inputHold.captureCommands = nullptr;
+    if (inputHold.captureCommands)
+        for (UINT i = 0; i < matchCount; ++i)
+            if (matchLists[i] == inputHold.captureCommands || lists[i] == inputHold.captureCommands)
+                inputHold.captureCommands = nullptr;
     if (gpuTime)
-        gpuTime->Submitted(queue, count, lists);
+        gpuTime->Submitted(queue, matchCount, matchLists, hasSharedSignal ? sharedFence : nullptr, sharedValue);
     if (ngxTime)
-        ngxTime->Submitted(queue, count, lists);
+        ngxTime->Submitted(queue, matchCount, matchLists, hasSharedSignal ? sharedFence : nullptr, sharedValue);
     if (!late.tracking.load())
         return;
     for (auto& slot : late.slots)
         if (slot.pending && !slot.submitted)
-            for (UINT i = 0; i < count; ++i)
-                if (lists[i] == slot.producer)
+            for (UINT i = 0; i < matchCount; ++i)
+                if (matchLists[i] == slot.producer || lists[i] == slot.producer)
                 {
                     // Signal after ExecuteCommandLists, never when merely recording the copy.
                     slot.submitted = true;
                     late.producerQueue = queue;
-                    ID3D12CommandQueue* realQueue = nullptr;
-                    slot.producerQueue =
-                        Util::CheckForRealObject(__FUNCTION__, queue, (IUnknown**) &realQueue) ? realQueue : queue;
+                    slot.producerQueue = realQueue;
                     if (FAILED(queue->Signal(slot.fence.Get(), slot.ready)))
                     {
                         // The copy already executed. Keep its unsignalled fence protecting

@@ -72,24 +72,22 @@ bool CurvePair(uint sampleIndex, uint2 size, bool pq, out float2 pair)
     return all(isfinite(scene)) && all(isfinite(display)) && x > 1e-6 && y > 1e-6;
 }
 
-float4 FitResponse(uint bin, bool pq)
+groupshared float2 gFitPairs[1024];
+
+float4 FitResponseFromShared(uint bin, bool validDimensions)
 {
-    uint w, h;
-    source.GetDimensions(w, h);
-    uint rw, rh;
-    reference.GetDimensions(rw, rh);
-    if (w != rw || h != rh || bin >= kCurveBins) return 0.0;
+    if (!validDimensions || bin >= kCurveBins) return 0.0;
     float center = kCurveMin + (bin + 0.5) * kCurveStep;
     float4 fit = 0.0;
     // A local linear fit, then robust refit to suppress inconsistent HUD/effect samples.
-    // No CPU readback or histogram atomics; about 98K paired samples across all bins.
+    // All 64 lanes in the group cooperatively populate gFitPairs once before fitting their 8 bins.
     [loop] for (uint iteration = 0; iteration < 2; ++iteration)
     {
         float total = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0, syy = 0.0;
         [loop] for (uint i = 0; i < 1024; ++i)
         {
-            float2 pair;
-            if (!CurvePair(i, uint2(w, h), pq, pair)) continue;
+            float2 pair = gFitPairs[i];
+            if (pair.x < -1e20) continue;
             float x = pair.x - center, y = pair.y;
             float weight = saturate(1.0 - abs(x) / 0.75);
             if (iteration != 0)
@@ -160,14 +158,30 @@ float3 MatchBrightness(float3 light, float3 scene, float3 gain)
     return all(isfinite(matched)) ? lerp(fallback, matched, confidence) : fallback;
 }
 [numthreads(8, 8, 1)]
-void CSMain(uint3 id : SV_DispatchThreadID)
+void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupThreadId : SV_GroupThreadID)
 {
-    if (id.x >= width || id.y >= height) return;
     if (mode == 6 || mode == 7)
     {
-        target[id.xy] = FitResponse(id.x, mode == 7);
+        uint w, h, rw, rh;
+        source.GetDimensions(w, h);
+        reference.GetDimensions(rw, rh);
+        const bool validDimensions = (w == rw && h == rh);
+        if (validDimensions)
+        {
+            const uint lane = groupThreadId.y * 8u + groupThreadId.x;
+            const bool pq = (mode == 7);
+            [loop] for (uint i = lane; i < 1024u; i += 64u)
+            {
+                float2 pair;
+                gFitPairs[i] = CurvePair(i, uint2(w, h), pq, pair) ? pair : float2(-1e30, 0.0);
+            }
+        }
+        GroupMemoryBarrierWithGroupSync();
+        if (id.x < width && id.y < height)
+            target[id.xy] = FitResponseFromShared(id.x, validDimensions);
         return;
     }
+    if (id.x >= width || id.y >= height) return;
     float4 pixel = source.Load(int3(id.xy, 0));
     const float3x3 to709 = {
          1.6604910, -0.5876411, -0.0728499,

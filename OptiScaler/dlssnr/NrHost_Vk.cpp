@@ -46,6 +46,71 @@ struct Launch : LaunchFields
     NVAPI_CU_KERNEL_LAUNCH_PARAMS dispatch {};
     std::unique_ptr<NrFourBitPlan::Operation> fourBit;
 };
+struct PendingCopy
+{
+    std::shared_ptr<Allocation> staging;
+    VkBuffer dst = {};
+    VkDeviceSize bytes = 0;
+};
+struct PendingFill
+{
+    VkBuffer dst = {};
+};
+struct RetiredStaging
+{
+    uint64_t eval = 0;
+    std::shared_ptr<Allocation> staging;
+};
+std::pair<std::shared_ptr<Allocation>, uint64_t> AllocateDeviceBuffer(
+    VkPhysicalDevice physical, VkDevice device, PFN_vkGetBufferDeviceAddressKHR bufferAddress, bool legacyAddress,
+    uint64_t bytes, VkBufferUsageFlags extraUsage)
+{
+    auto storage = std::make_shared<Allocation>(device);
+    VkBufferCreateInfo ci { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    ci.size = bytes;
+    ci.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | extraUsage;
+    Check(vkCreateBuffer(device, &ci, nullptr, &storage->buffer), "create Vulkan device buffer");
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(device, storage->buffer, &req);
+    VkMemoryAllocateFlagsInfo flags { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO };
+    flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, legacyAddress ? nullptr : &flags };
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = FindVkMemoryType(physical, req.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (ai.memoryTypeIndex == UINT32_MAX)
+        Fail("no Vulkan device-local memory type");
+    Check(vkAllocateMemory(device, &ai, nullptr, &storage->memory), "allocate Vulkan device memory");
+    Check(vkBindBufferMemory(device, storage->buffer, storage->memory, 0), "bind Vulkan device buffer");
+    VkBufferDeviceAddressInfo bi { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
+    bi.buffer = storage->buffer;
+    const uint64_t address = bufferAddress(device, &bi);
+    if (!address)
+        Fail("Vulkan buffer device address is unavailable");
+    return { std::move(storage), address };
+}
+std::pair<std::shared_ptr<Allocation>, void*> AllocateStagingBuffer(VkPhysicalDevice physical, VkDevice device,
+                                                                    uint64_t bytes)
+{
+    auto storage = std::make_shared<Allocation>(device);
+    VkBufferCreateInfo ci { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    ci.size = bytes;
+    ci.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    Check(vkCreateBuffer(device, &ci, nullptr, &storage->buffer), "create Vulkan staging buffer");
+    VkMemoryRequirements req;
+    vkGetBufferMemoryRequirements(device, storage->buffer, &req);
+    VkMemoryAllocateInfo ai { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = FindVkMemoryType(physical, req.memoryTypeBits,
+                                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+    if (ai.memoryTypeIndex == UINT32_MAX)
+        Fail("no Vulkan host-visible staging memory type");
+    Check(vkAllocateMemory(device, &ai, nullptr, &storage->memory), "allocate Vulkan staging memory");
+    Check(vkBindBufferMemory(device, storage->buffer, storage->memory, 0), "bind Vulkan staging buffer");
+    void* mapped = nullptr;
+    Check(vkMapMemory(device, storage->memory, 0, bytes, 0, &mapped), "map Vulkan staging memory");
+    storage->mapped = true;
+    return { std::move(storage), mapped };
+}
 } // namespace
 
 VulkanMemory AllocateVulkanMemory(VkPhysicalDevice physical, VkDevice device, uint64_t bytes, bool mapped)
@@ -114,8 +179,13 @@ struct VulkanHost::Impl : NrLayer::Context
     std::vector<Launch*> order;
     Geometry geometry;
     NrLayer::Memory records, arena;
+    std::vector<PendingCopy> pendingCopies;
+    std::vector<PendingFill> pendingFills;
+    std::vector<RetiredStaging> retiredStaging;
     VkSampler point {}, linear {};
     ImageVk history, network, inputCopy;
+    uint64_t historyTex = 0, historySurf = 0, netoutTex = 0, netoutSurf = 0, inputcopyTex = 0, inputcopySurf = 0;
+    uint64_t evaluations = 0;
     uint32_t sinceReset = 0;
     bool useFourBit = false;
 
@@ -150,23 +220,62 @@ struct VulkanHost::Impl : NrLayer::Context
 
     NrLayer::Memory Allocate(uint64_t bytes, bool mapped)
     {
-        auto memory = AllocateVulkanMemory(physical, device, bytes, mapped);
+        if (!mapped)
+        {
+            auto [storage, address] = AllocateDeviceBuffer(physical, device, bufferAddress, legacyAddress, bytes, 0);
+            return { std::move(storage), address, nullptr };
+        }
+        auto memory = AllocateVulkanMemory(physical, device, bytes, true);
         return { std::move(memory.owner), memory.address, memory.mapped };
+    }
+    NrLayer::Memory AllocateStaged(uint64_t bytes)
+    {
+        auto [dst, address] =
+            AllocateDeviceBuffer(physical, device, bufferAddress, legacyAddress, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        auto [staging, mapped] = AllocateStagingBuffer(physical, device, bytes);
+        pendingCopies.push_back({ std::move(staging), dst->buffer, bytes });
+        return { std::move(dst), address, mapped };
     }
     NrLayer::Memory AllocateMemory(uint64_t bytes, bool upload) override
     {
-        // Layer counters start at zero, including those allocated during an evaluation.
-        auto memory = Allocate(bytes, true);
-        if (!upload)
-            memset(memory.mapped, 0, size_t(bytes));
-        return memory;
+        if (upload)
+            return AllocateStaged(bytes);
+        // Layer counters and activation scratch stay in pure DEVICE_LOCAL VRAM and are zeroed on the GPU.
+        auto [dst, address] =
+            AllocateDeviceBuffer(physical, device, bufferAddress, legacyAddress, bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+        pendingFills.push_back({ dst->buffer });
+        return { std::move(dst), address, nullptr };
+    }
+    void FlushPendingTransfers()
+    {
+        if (!retiredStaging.empty())
+        {
+            std::erase_if(retiredStaging, [&](const RetiredStaging& r) { return evaluations >= r.eval + 8; });
+        }
+        if (pendingCopies.empty() && pendingFills.empty())
+            return;
+        for (auto& c : pendingCopies)
+        {
+            VkBufferCopy region { 0, 0, c.bytes };
+            vkCmdCopyBuffer(cmd, c.staging->buffer, c.dst, 1, &region);
+            retiredStaging.push_back({ evaluations, std::move(c.staging) });
+        }
+        pendingCopies.clear();
+        for (const auto& f : pendingFills)
+            vkCmdFillBuffer(cmd, f.dst, 0, VK_WHOLE_SIZE, 0);
+        pendingFills.clear();
+        VkMemoryBarrier barrier { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier,
+                             0, nullptr, 0, nullptr);
     }
     void Barrier() override
     {
         VkMemoryBarrier barrier { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-        barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
-        barrier.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1,
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
                              &barrier, 0, nullptr, 0, nullptr);
     }
     static Impl& Active() { return *static_cast<Impl*>(NrLayer::active); }
@@ -201,6 +310,7 @@ struct VulkanHost::Impl : NrLayer::Context
                                        NvU32 count)
     {
         auto& self = Active();
+        self.FlushPendingTransfers();
         for (unsigned j = 0; j < count; ++j)
         {
             const auto& p = kernels[j];
@@ -226,7 +336,8 @@ struct VulkanHost::Impl : NrLayer::Context
     void Init(const std::filesystem::path& assets, unsigned preset)
     {
         NrLayer::Scope scope(this);
-        useFourBit = !Nvfp4::IsInt8(preset);
+        const bool isFp8 = Nvfp4::IsFp8(preset);
+        useFourBit = !Nvfp4::IsInt8(preset) && !isFp8;
         VkPhysicalDeviceCudaKernelLaunchPropertiesNV arch {
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUDA_KERNEL_LAUNCH_PROPERTIES_NV
         };
@@ -235,13 +346,16 @@ struct VulkanHost::Impl : NrLayer::Context
         std::string code;
         if (arch.computeCapabilityMajor == 12 && arch.computeCapabilityMinor == 0)
             code = "sm120";
-        else if (!useFourBit && arch.computeCapabilityMajor == 8 &&
-                 (arch.computeCapabilityMinor == 6 || arch.computeCapabilityMinor == 9))
+        else if (!useFourBit && arch.computeCapabilityMajor == 8 && arch.computeCapabilityMinor == 9)
+            code = "sm89";
+        else if (!useFourBit && arch.computeCapabilityMajor == 8 && arch.computeCapabilityMinor == 6)
             code = "sm86";
         else
-            Fail(useFourBit ? "NVFP4 requires an RTX 50 series GPU" : "INT8 requires an RTX 30, 40 or 50 series GPU");
-        auto folder = assets / (useFourBit ? "host4" : "int8");
-        auto set = useFourBit ? Nvfp4::WeightSet(preset) : Nvfp4::Int8Set(preset);
+            Fail(useFourBit ? "NVFP4 requires an RTX 50 series GPU"
+                 : isFp8    ? "FP8 requires an RTX 30, 40 or 50 series GPU"
+                            : "INT8 requires an RTX 30, 40 or 50 series GPU");
+        auto folder = assets / (useFourBit ? "host4" : isFp8 ? "fp8" : "int8");
+        auto set = useFourBit ? Nvfp4::WeightSet(preset) : isFp8 ? Nvfp4::Fp8Set(preset) : Nvfp4::Int8Set(preset);
         const NrFourBitPlan::Driver driver { Module, Function, nullptr, nullptr, Submit };
         if (useFourBit)
         {
@@ -267,7 +381,7 @@ struct VulkanHost::Impl : NrLayer::Context
                 !NrFfnV2::SetComplete(weights, &missing))
                 Fail("missing NVFP4 weights: " + missing);
         }
-        plan = ReadPlan<Launch>(folder / (useFourBit ? "modelA_fp8.plan" : "modelA_i8.plan"));
+        plan = ReadPlan<Launch>(folder / (useFourBit || isFp8 ? "modelA_fp8.plan" : "modelA_i8.plan"));
         for (auto& op : plan.launches)
             if (op.layout == "any" || op.layout == "3109")
                 order.push_back(&op);
@@ -280,11 +394,11 @@ struct VulkanHost::Impl : NrLayer::Context
         RecordLayout index;
         if (!useFourBit)
         {
-            auto stem = "int8_set" + std::to_string(set);
+            auto stem = (isFp8 ? "fp8_set" : "int8_set") + std::to_string(set);
             auto file = folder / (stem + ".bin");
             auto blob = ReadAll(file);
             index.Read(folder / (stem + ".txt"), file, blob);
-            records = Allocate(index.blendAt + 4608, true);
+            records = AllocateStaged(index.blendAt + 4608);
             memset(records.mapped, 0, size_t(index.blendAt + 4608));
             memcpy(records.mapped, blob.data(), blob.size());
             memcpy(static_cast<char*>(records.mapped) + index.blendAt, &kBlendWeight, 2);
@@ -363,19 +477,27 @@ struct VulkanHost::Impl : NrLayer::Context
         if (!image.Ensure(device, physical, unsigned(geometry.W), unsigned(geometry.H), VK_FORMAT_R16G16B16A16_SFLOAT))
             Fail("could not allocate Vulkan model image");
     }
-    void BeginImage(ImageVk& image)
+    void BeginImages(std::initializer_list<ImageVk*> images)
     {
-        if (image.layout == VK_IMAGE_LAYOUT_GENERAL)
-            return;
-        VkImageMemoryBarrier b { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
-        b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-        b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-        b.image = image.info.Image;
-        b.subresourceRange = image.info.SubresourceRange;
-        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr,
-                             0, nullptr, 1, &b);
-        image.layout = VK_IMAGE_LAYOUT_GENERAL;
+        VkImageMemoryBarrier barriers[4] {};
+        uint32_t count = 0;
+        for (auto* image : images)
+        {
+            if (!image || !image->Valid() || image->layout == VK_IMAGE_LAYOUT_GENERAL)
+                continue;
+            auto& b = barriers[count++];
+            b.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+            b.oldLayout = image->layout;
+            b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+            b.image = image->info.Image;
+            b.subresourceRange = image->info.SubresourceRange;
+            image->layout = VK_IMAGE_LAYOUT_GENERAL;
+        }
+        if (count > 0)
+            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0,
+                                 nullptr, 0, nullptr, count, barriers);
     }
     uint64_t Handle(VkImageView image, VkSampler sampler = {}) const
     {
@@ -406,31 +528,42 @@ void VulkanHost::Evaluate(VkCommandBuffer cmd, VkImageView colour, VkImageView m
     m.cmd = cmd;
     reset = reset || !m.sinceReset || !motion;
     const bool graded = settings.style != 0 || settings.intensity != 1.f;
+    m.FlushPendingTransfers();
     m.Image(m.history);
+    if (!m.historyTex)
+    {
+        m.historyTex = m.Handle(m.history.info.ImageView, m.linear);
+        m.historySurf = m.Handle(m.history.info.ImageView);
+    }
     if (graded)
     {
         m.Image(m.network);
         m.Image(m.inputCopy);
+        if (!m.netoutTex)
+        {
+            m.netoutTex = m.Handle(m.network.info.ImageView, m.point);
+            m.netoutSurf = m.Handle(m.network.info.ImageView);
+            m.inputcopyTex = m.Handle(m.inputCopy.info.ImageView, m.point);
+            m.inputcopySurf = m.Handle(m.inputCopy.info.ImageView);
+        }
     }
-    m.BeginImage(m.history);
     if (graded)
-    {
-        m.BeginImage(m.network);
-        m.BeginImage(m.inputCopy);
-    }
+        m.BeginImages({ &m.history, &m.network, &m.inputCopy });
+    else
+        m.BeginImages({ &m.history });
     FrameHandles h {};
     h.colourTex = m.Handle(colour, m.point);
     h.outputSurf = m.Handle(output);
     if (!reset)
         h.motionTex = m.Handle(motion, m.point);
-    h.historyTex = m.Handle(m.history.info.ImageView, m.linear);
-    h.historySurf = m.Handle(m.history.info.ImageView);
+    h.historyTex = m.historyTex;
+    h.historySurf = m.historySurf;
     if (graded)
     {
-        h.netoutTex = m.Handle(m.network.info.ImageView, m.point);
-        h.netoutSurf = m.Handle(m.network.info.ImageView);
-        h.inputcopyTex = m.Handle(m.inputCopy.info.ImageView, m.point);
-        h.inputcopySurf = m.Handle(m.inputCopy.info.ImageView);
+        h.netoutTex = m.netoutTex;
+        h.netoutSurf = m.netoutSurf;
+        h.inputcopyTex = m.inputcopyTex;
+        h.inputcopySurf = m.inputcopySurf;
     }
     else
         h.outputTex = m.Handle(output, m.point);
@@ -445,11 +578,12 @@ void VulkanHost::Evaluate(VkCommandBuffer cmd, VkImageView colour, VkImageView m
     const auto before = m.useFourBit ? NrPassRuntime::ReadWork() : NrPassRuntime::Work {};
     for (auto* op : m.order)
     {
-        if (op->styles == "graded" && !graded)
+        if (op->gradedOnly && !graded)
             continue;
-        if (op->barrier)
+        if (op->barrier && op->idx != 1 && op->idx != 156)
             m.Barrier();
-        FrameParameters(*op, m.geometry, m.plan.grades, tuning, h, reset, graded, m.sinceReset);
+        if (!op->dynamicFields.empty())
+            FrameParameters(*op, m.geometry, m.plan.grades, tuning, h, reset, graded, m.sinceReset);
         auto dispatch = op->dispatch;
         dispatch.pParams = op->parameters.data();
         if (op->fourBit)
@@ -472,7 +606,9 @@ void VulkanHost::Evaluate(VkCommandBuffer cmd, VkImageView colour, VkImageView m
             after.ffnFaults != before.ffnFaults)
             Fail("the Vulkan NVFP4 layers did not complete the selected model");
     }
-    m.Barrier();
+    // Callers immediately transition output from GENERAL to SHADER_READ_ONLY_OPTIMAL or TRANSFER_SRC_OPTIMAL,
+    // which synchronizes COMPUTE_SHADER writes without a redundant ALL_COMMANDS trailing barrier.
     m.sinceReset = reset ? 1 : m.sinceReset + 1;
+    ++m.evaluations;
 }
 } // namespace DlssNr

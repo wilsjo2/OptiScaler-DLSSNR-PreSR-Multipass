@@ -57,7 +57,9 @@ void App::Run(CaptureSource source, Settings initial) {
         double fpsSince = ClockMs(); int displayedFps = 0;
         int displayedOutputFps = session->fg ? 0 : -1;
         uint64_t fpsPresented = 0;
-        Settings applied; bool processed = false, historyReset = true;
+        Settings applied, cachedSettings = initial;
+        uint64_t seenSettingsVersion = settingsVersion.load(std::memory_order_acquire);
+        bool processed = false, historyReset = true;
         FramePacer pacer; bool pendingCapture = false;
         double previousCaptureTime = 0; HWND previousForeground = nullptr;
         std::wstring pausedReason;
@@ -75,8 +77,11 @@ void App::Run(CaptureSource source, Settings initial) {
                 TranslateMessage(&message); DispatchMessageW(&message);
             }
             session->display->RefreshVisibility();
-            if (!g.Complete()) {
-                const auto start = ClockMs(); g.WaitForCompletion(stop.value);
+            // 2-frames-in-flight pipelining: wait only for slot N-2 (CanBegin), except during calibration readback.
+            if (calibration.Active() ? !g.Complete() : !g.CanBegin()) {
+                const auto start = ClockMs();
+                if (calibration.Active()) g.WaitForCompletion(stop.value);
+                else g.WaitForSlot(stop.value);
                 timings.gpuWait += ClockMs() - start; continue;
             }
             std::array<double, unsigned(GpuStage::Count)> stages{};
@@ -91,8 +96,15 @@ void App::Run(CaptureSource source, Settings initial) {
             pendingCapture |= acquired;
             const bool fresh = pendingCapture;
             calibration.Completed(); // the frame it copied has completed: read it and choose the next values
-            Settings current; std::optional<Calibration::Request> wanted; bool cancel = false;
-            { std::lock_guard lock(mutex); current = settings; wanted = std::move(calibrationRequest); calibrationRequest.reset(); cancel = calibrationCancel; calibrationCancel = false; }
+            Settings current = cachedSettings; std::optional<Calibration::Request> wanted; bool cancel = false;
+            const uint64_t version = settingsVersion.load(std::memory_order_acquire);
+            if (version != seenSettingsVersion) {
+                std::lock_guard lock(mutex);
+                cachedSettings = settings; current = cachedSettings;
+                wanted = std::move(calibrationRequest); calibrationRequest.reset();
+                cancel = calibrationCancel; calibrationCancel = false;
+                seenSettingsVersion = version;
+            }
             if (cancel) calibration.Cancel();
             if (wanted) {
                 try { calibration.Start(*wanted, current); }
@@ -162,7 +174,7 @@ void App::Run(CaptureSource source, Settings initial) {
                 session->composer = std::make_unique<ModelCompare>(g);
                 Log(std::format("Model comparison: the other side runs model {}.", current.compareModel));
             } else if (!comparing && session->comparison) {
-                // (Every earlier list has completed: the loop waits for the GPU before a frame is recorded.)
+                if (!g.Drain()) throw std::runtime_error("GPU timeout ending model comparison.");
                 session->composer.reset(); session->comparison.reset();
                 Log("Model comparison: off.");
             }
@@ -189,8 +201,7 @@ void App::Run(CaptureSource source, Settings initial) {
             // Low latency: a newer frame of the same size may have arrived while the frame was prepared (FG's Reflex
             // sleep, resizing): take it now, right before recording. (Not while calibrating: its frame is held.)
             bool reacquired = false;
-            // (Only while the GPU is idle: resizing may have submitted work that reads the current input.)
-            if (lowLatency && !calibrating && !current.holdFrame && g.Complete() && capture.NextOfSize(capture.width, capture.height)) {
+            if (lowLatency && !calibrating && !current.holdFrame && g.CanBegin() && capture.NextOfSize(capture.width, capture.height)) {
                 reacquired = true; acquiredAt = ClockMs();
                 if (previousCaptureTime > 0) frameTime = (float)std::clamp(capture.timestamp - previousCaptureTime, 1.0, 1000.0);
             }
@@ -205,6 +216,8 @@ void App::Run(CaptureSource source, Settings initial) {
                 session->comparison->Run(capture.Input(), otherSide, hdr, reset || (processed && current != applied), desktopWhite, frameTime, -1, -1);
                 processor.differenceAgainst = session->comparison->LastAnswer();
             }
+            if (!comparing && !calibrating && !pictureSide.showFoveation && !pictureSide.HasPassResolutionOverrides())
+                processor.directTarget = session->display->PrepareDirectOutput();
             auto* output = processor.Run(capture.Input(), pictureSide, hdr, reset, desktopWhite, frameTime, calibrating ? -1 : displayedFps, calibrating ? -1 : displayedOutputFps);
             if (comparing && !differing) {
                 auto* other = session->comparison->Run(capture.Input(), otherSide, hdr, reset || (processed && current != applied), desktopWhite, frameTime, -1, -1);

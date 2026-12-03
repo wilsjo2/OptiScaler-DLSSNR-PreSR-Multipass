@@ -157,20 +157,41 @@ ShaderPass_Dx12 MakeDlssNrPass(DlssNr_Dx12& shader, ID3D12Device* device, ID3D12
             struct RestoreInputs
             {
                 ID3D12GraphicsCommandList* commandList;
-                std::vector<std::pair<ID3D12Resource*, D3D12_RESOURCE_STATES>> resources;
+                std::pair<ID3D12Resource*, D3D12_RESOURCE_STATES> resources[4] {};
+                UINT count = 0;
+                D3D12_RESOURCE_BARRIER pending[4] {};
+                UINT pendingCount = 0;
                 void Read(ID3D12Resource* resource, D3D12_RESOURCE_STATES state)
                 {
-                    if (resource == nullptr ||
-                        std::any_of(resources.begin(), resources.end(),
-                                    [resource](const auto& entry) { return entry.first == resource; }))
+                    if (resource == nullptr || count >= 4)
                         return;
-                    resources.emplace_back(resource, state);
-                    NrBarrier(commandList, resource, state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    for (UINT i = 0; i < count; ++i)
+                        if (resources[i].first == resource)
+                            return;
+                    resources[count++] = { resource, state };
+                    if (state != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+                        pending[pendingCount++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                            resource, state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                }
+                void Flush()
+                {
+                    if (pendingCount > 0)
+                    {
+                        commandList->ResourceBarrier(pendingCount, pending);
+                        pendingCount = 0;
+                    }
                 }
                 ~RestoreInputs()
                 {
-                    for (auto it = resources.rbegin(); it != resources.rend(); ++it)
-                        NrBarrier(commandList, it->first, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, it->second);
+                    D3D12_RESOURCE_BARRIER barriers[4] {};
+                    UINT n = 0;
+                    for (UINT i = count; i-- > 0;)
+                        if (resources[i].second != D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+                            barriers[n++] = CD3DX12_RESOURCE_BARRIER::Transition(
+                                resources[i].first, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                resources[i].second);
+                    if (n > 0)
+                        commandList->ResourceBarrier(n, barriers);
                 }
             } restore { commandList };
 
@@ -183,6 +204,7 @@ ShaderPass_Dx12 MakeDlssNrPass(DlssNr_Dx12& shader, ID3D12Device* device, ID3D12
                 shader.SetBufferState(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             restore.Read(depth, states.depth);
             restore.Read(motion, states.motion);
+            restore.Flush();
 
             const bool result = shader.Dispatch(commandList, input, depth, motion, output, frame, timingQueue);
             if (beforeUpscale)

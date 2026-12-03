@@ -13,6 +13,7 @@ private:
     std::array<ComPtr<ID3D12PipelineState>, 9> pipelines;
     ComPtr<ID3D12DescriptorHeap> heap;
     ComPtr<ID3D12Resource> constants;
+    BYTE* mappedConstants = nullptr;
     UINT stride = 0;
 };
 }

@@ -7,6 +7,8 @@ void DlssNr_Dx12::State::EncodeInput(EncodeContext& context)
     const auto& frame = context.frame;
     auto* cmdList = context.cmdList;
     auto* device = context.device;
+    auto*& sourceTex = context.source;
+    auto& sourceState = context.sourceState;
     auto* target = context.target;
     auto& targetState = context.targetState;
     auto& whitePoint = context.whitePoint;
@@ -17,28 +19,34 @@ void DlssNr_Dx12::State::EncodeInput(EncodeContext& context)
     const bool targetSupportsUav = context.targetSupportsUav;
     const bool reduced = workWidth != width || workHeight != height;
     const bool isHdrBuffer = frame.ColourIsLinearHdr;
+    const auto TransitionSource = [&](D3D12_RESOURCE_STATES to)
+    {
+        Barrier(cmdList, sourceTex, sourceState, to);
+        sourceState = to;
+        if (sourceTex == target)
+            targetState = to;
+    };
     const auto TransitionTarget = [&](D3D12_RESOURCE_STATES to)
     {
         Barrier(cmdList, target, targetState, to);
         targetState = to;
+        if (sourceTex == target)
+            sourceState = to;
     };
     whitePoint =
         frame.WhitePointOverride > 0.0f ? frame.WhitePointOverride : cfg.DlssNrWhitePointScale.value_or_default();
 
     const bool wasHeld = nr.heldActive;
     // Frame hold. Freeze the encode's input so a live setting change re-renders the same frame. This
-    // is self-contained on purpose: it copies the output aside on hold-on and copies it BACK over the
-    // live output before the encode reads it while held, so the encode's own path and barriers below
-    // are untouched and the default (hold off) is byte-identical. See design/frame-hold.md.
-    //
-    // `target` is UAV here (normalised at entry). The held copy is
-    // left in COPY_SOURCE after capture and stays there for every restore.
+    // is self-contained on purpose: it copies the source aside on hold-on and copies it BACK over the
+    // live target before the encode reads it while held, so the default (hold off) is byte-identical.
+    // The held copy is left in COPY_SOURCE after capture and stays there for every restore.
     {
         const bool hold = cfg.DlssNrHoldFrame.value_or_default();
 
         if (hold)
         {
-            const D3D12_RESOURCE_DESC td = target->GetDesc();
+            const D3D12_RESOURCE_DESC td = sourceTex->GetDesc();
             const bool needCapture = !nr.heldActive || nr.heldColor == nullptr ||
                                      (unsigned int) td.Width != nr.heldWidth || td.Height != nr.heldHeight ||
                                      td.Format != nr.heldFormat;
@@ -46,7 +54,7 @@ void DlssNr_Dx12::State::EncodeInput(EncodeContext& context)
             if (needCapture)
             {
                 // Hold-on (or the output changed shape under a hold): capture THIS frame, do not
-                // restore -- target already holds the frame to freeze, and the pass runs on it.
+                // restore -- sourceTex already holds the frame to freeze, and the pass runs on it.
                 if (nr.heldColor != nullptr)
                     ParkNrResource(nr.heldColor);
 
@@ -54,13 +62,17 @@ void DlssNr_Dx12::State::EncodeInput(EncodeContext& context)
 
                 if (nr.heldColor != nullptr)
                 {
-                    const D3D12_RESOURCE_STATES priorTargetState = targetState;
-                    TransitionTarget(D3D12_RESOURCE_STATE_COPY_SOURCE);
-                    Barrier(cmdList, nr.heldColor, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            D3D12_RESOURCE_STATE_COPY_DEST);
-                    cmdList->CopyResource(nr.heldColor, target);
-                    Barrier(cmdList, nr.heldColor, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                    TransitionTarget(priorTargetState);
+                    const D3D12_RESOURCE_STATES priorSourceState = sourceState;
+                    BarrierBatch pre(cmdList);
+                    pre.Transition(sourceTex, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    pre.Transition(nr.heldColor, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                   D3D12_RESOURCE_STATE_COPY_DEST);
+                    pre.Flush();
+                    cmdList->CopyResource(nr.heldColor, sourceTex);
+                    BarrierBatch post(cmdList);
+                    post.Transition(nr.heldColor, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    post.Transition(sourceTex, D3D12_RESOURCE_STATE_COPY_SOURCE, priorSourceState);
+                    post.Flush();
 
                     nr.heldActive = true;
                     nr.heldWidth = (unsigned int) td.Width;
@@ -71,11 +83,14 @@ void DlssNr_Dx12::State::EncodeInput(EncodeContext& context)
             }
             else
             {
-                // Held: restore the frozen frame onto the live output before the encode reads it.
+                // Held: restore the frozen frame onto target before the encode reads it.
                 const D3D12_RESOURCE_STATES priorTargetState = targetState;
                 TransitionTarget(D3D12_RESOURCE_STATE_COPY_DEST);
                 cmdList->CopyResource(target, nr.heldColor);
                 TransitionTarget(priorTargetState);
+                // On a held frame, read from target (which now holds the frozen frame).
+                sourceTex = target;
+                sourceState = targetState;
             }
 
             // Keep the captured white point for the held comparison.
@@ -123,21 +138,24 @@ void DlssNr_Dx12::State::EncodeInput(EncodeContext& context)
             bool ready = false;
             if (source == 3)
             {
-                const auto previous = targetState;
-                TransitionTarget(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                // Keep sourceTex in SRV straight into Encode below (no SRV->UAV->SRV ping-pong).
+                TransitionSource(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 meter.Mode = DlssNrMode_Meter;
                 meter.Width = meter.Height = 64;
-                ready = shader.DispatchPass(cmdList, meter, target, nullptr, nullptr, nullptr, nullptr,
+                ready = shader.DispatchPass(cmdList, meter, sourceTex, nullptr, nullptr, nullptr, nullptr,
                                             nr.exposureMeter, nullptr);
-                TransitionTarget(previous);
                 Barrier(cmdList, nr.exposureMeter, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
                 meter.Mode = DlssNrMode_AutoExposure;
                 meter.Width = meter.Height = 1;
                 ready = ready && shader.DispatchPass(cmdList, meter, nr.exposureMeter, nullptr, nullptr, nullptr,
                                                      nullptr, nr.exposure, nullptr);
-                Barrier(cmdList, nr.exposureMeter, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                BarrierBatch postMeter(cmdList);
+                postMeter.Transition(nr.exposureMeter, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                postMeter.Transition(nr.exposure, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                postMeter.Flush();
             }
             else
             {
@@ -147,10 +165,12 @@ void DlssNr_Dx12::State::EncodeInput(EncodeContext& context)
                 meter.Width = meter.Height = 1;
                 ready = shader.DispatchPass(cmdList, meter, gameExposure, nullptr, nullptr, nullptr, nullptr,
                                             nr.exposure, nullptr);
-                Barrier(cmdList, gameExposure, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, prior);
+                BarrierBatch postExp(cmdList);
+                postExp.Transition(gameExposure, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, prior);
+                postExp.Transition(nr.exposure, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                postExp.Flush();
             }
-            Barrier(cmdList, nr.exposure, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             nr.exposureReadable = true;
             if (ready)
             {
@@ -161,26 +181,31 @@ void DlssNr_Dx12::State::EncodeInput(EncodeContext& context)
         }
     }
 
+    // When reading from an immutable source (source != target) or when target lacks UAV support
+    // (Resolve reads target directly and writes nr.hdrCopy), Encode skips writing gKeep (bit 1).
+    context.skipKeep = (sourceTex != target) || !targetSupportsUav;
+
     DlssNrConstants encodeParams = context.exposure ? context.exposureConstants : DlssNrConstants {};
     encodeParams.Mode = DlssNrMode_Encode;
-    // A frame that is already display-referred is handed over untouched: the encode becomes a copy and
-    // the resolve adds the model's edit back at full scale.
-    encodeParams.Passthrough = isHdrBuffer ? 0u : 1u;
+    // Bit 0: passthrough (frame is already display-referred). Bit 1: skipKeep.
+    encodeParams.Passthrough = (isHdrBuffer ? 0u : 1u) | (context.skipKeep ? 2u : 0u);
     encodeParams.WhitePoint = whitePoint;
     encodeParams.ReversibleMode = cfg.DlssNrReversibleMode.value_or_default();
     encodeParams.Width = width;
     encodeParams.Height = height;
 
-    TransitionTarget(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    context.encodeSucceeded = shader.DispatchPass(cmdList, encodeParams, target, nullptr, nullptr, context.exposure,
-                                                  nullptr, nr.colorCopy, nr.hdrCopy);
+    TransitionSource(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    context.encodeSucceeded = shader.DispatchPass(cmdList, encodeParams, sourceTex, nullptr, nullptr, context.exposure,
+                                                  nullptr, nr.colorCopy, context.skipKeep ? nullptr : nr.hdrCopy);
 
-    if (targetSupportsUav)
-        TransitionTarget(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     // The transitions double as the wait for the encode's writes.
-    Barrier(cmdList, nr.colorCopy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    Barrier(cmdList, nr.hdrCopy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    BarrierBatch postEncode(cmdList);
+    postEncode.Transition(nr.colorCopy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    if (!context.skipKeep)
+        postEncode.Transition(nr.hdrCopy, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    postEncode.Flush();
 
     // Below full resolution the model is shown a filtered shrink of the proxy; the edit it returns is
     // enlarged during the resolve while the frame underneath stays full size and untouched.
@@ -271,7 +296,7 @@ DlssNrConstants DlssNr_Dx12::State::MakeResolveConstants(const EncodeContext& co
     resolveParams.MaxRatio = cfg.DlssNrMaxRatio.value_or_default();
     resolveParams.Transfer = DlssNrSpatialTransfer(cfg.DlssNrTransfer.value_or_default());
     resolveParams.DebugScale = cfg.DlssNrWhitePointScale.value_or_default();
-    resolveParams.Passthrough = isHdrBuffer ? 0u : 1u;
+    resolveParams.Passthrough = (isHdrBuffer ? 0u : 1u) | (context.skipKeep ? 2u : 0u);
     resolveParams.ReversibleMode = cfg.DlssNrReversibleMode.value_or_default();
     resolveParams.ApplyModel = cfg.DlssNrApplyModel.value_or_default() ? 1u : 0u;
     resolveParams.CompareMode = cfg.DlssNrCompare.value_or_default();
@@ -293,7 +318,7 @@ DlssNrConstants DlssNr_Dx12::State::MakeResolveConstants(const EncodeContext& co
                                      resolveParams.TransferStrength,
                                      resolveParams.ColourStrength,
                                      resolveParams.MaxRatio,
-                                     resolveParams.Passthrough,
+                                     resolveParams.Passthrough & 1u,
                                      resolveParams.DebugView,
                                      resolveParams.CompareMode,
                                      resolveParams.Transfer,

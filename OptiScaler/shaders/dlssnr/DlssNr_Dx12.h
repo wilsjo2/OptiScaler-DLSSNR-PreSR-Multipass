@@ -38,23 +38,27 @@ class DlssNr_Dx12 : public Shader_Dx12, public DlssNr_Common
   private:
     struct State;
     std::unique_ptr<State> _state;
-    FrameDescriptorHeap _frameHeaps[DLSSNR_NUM_OF_HEAPS];
 
-    // One constant buffer per heap, not one for the class.
-    //
-    // The shared buffer in the base class suits a shader that dispatches once a frame. Three
-    // dispatches recorded onto one command list all map and overwrite the same upload buffer before
-    // any of them executes, so every pass ends up reading whichever constants were written last --
-    // encode and downsample would run with the resolve's parameters.
-    ID3D12Resource* _constantBuffers[DLSSNR_NUM_OF_HEAPS] = {};
-
-    uint32_t _heapIndex = 0;
-
-    // The shader reads five inputs and writes two, and not every mode uses all of them. Unused slots
-    // still need a view bound -- an unbound descriptor is not an empty read, it is a read from
-    // nothing -- so a stand-in is written into whichever are spare.
+    // Single shader-visible ring heap (DLSSNR_NUM_OF_HEAPS * kDescriptorsPerSlot descriptors)
+    // and one persistently-mapped upload CB ring so consecutive dispatches never switch heaps
+    // or Map/Unmap/CreateConstantBufferView per dispatch.
     static constexpr uint32_t kSrvCount = 5;
     static constexpr uint32_t kUavCount = 2;
+    static constexpr uint32_t kDescriptorsPerSlot = kSrvCount + kUavCount + 1;
+    static constexpr uint32_t kCbStride =
+        (sizeof(DlssNrConstants) + D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1) &
+        ~(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT - 1);
+
+    ID3D12DescriptorHeap* _ringHeap = nullptr;
+    uint32_t _descriptorSize = 0;
+    D3D12_CPU_DESCRIPTOR_HANDLE _ringCpuStart {};
+    D3D12_GPU_DESCRIPTOR_HANDLE _ringGpuStart {};
+
+    ID3D12Resource* _cbRing = nullptr;
+    uint8_t* _cbRingMapped = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS _cbRingGpuAddr = 0;
+
+    uint32_t _heapIndex = 0;
 
     uint32_t _numThreadsX = 8;
     uint32_t _numThreadsY = 8;

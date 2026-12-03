@@ -1,6 +1,36 @@
 #include "pch.h"
 #include "DlssNr_Dx12_State.h"
 
+namespace
+{
+struct ResourceTransition
+{
+    ID3D12Resource* resource;
+    D3D12_RESOURCE_STATES from;
+    D3D12_RESOURCE_STATES to;
+};
+
+template <size_t N>
+void EmitTransitions(ID3D12GraphicsCommandList* cmd, const ResourceTransition (&list)[N])
+{
+    D3D12_RESOURCE_BARRIER barriers[N] {};
+    UINT count = 0;
+    for (const auto& t : list)
+    {
+        if (!t.resource || t.from == t.to)
+            continue;
+        auto& b = barriers[count++];
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = t.resource;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = t.from;
+        b.Transition.StateAfter = t.to;
+    }
+    if (count)
+        cmd->ResourceBarrier(count, barriers);
+}
+} // namespace
+
 auto DlssNr_Dx12::State::DeferredSrContext::Say(const std::string& text) -> void
 {
     if (status == text)
@@ -50,10 +80,10 @@ auto DlssNr_Dx12::State::DeferredSrContext::Allocate(Generation& g) -> bool
     g.edited = owner.CreateScratch(g.device, g.inputFormat, g.w, g.h);
     g.residualInput = owner.CreateScratch(g.device, DXGI_FORMAT_R16G16B16A16_FLOAT, g.w, g.h);
     g.residualOutput = owner.CreateScratch(g.device, DXGI_FORMAT_R16G16B16A16_FLOAT, g.outW, g.outH);
-    g.clean = owner.CreateScratch(g.device, g.outputFormat, g.outW, g.outH);
+    // g.clean is only allocated lazily in After() if the game's SR output denies SRV reads.
     g.composed = owner.CreateScratch(g.device, g.outputFormat, g.outW, g.outH);
     g.exposure = owner.CreateScratch(g.device, DXGI_FORMAT_R32_FLOAT, 1, 1);
-    if (!g.edited || !g.residualInput || !g.residualOutput || !g.clean || !g.composed || !g.exposure)
+    if (!g.edited || !g.residualInput || !g.residualOutput || !g.composed || !g.exposure)
         return false;
     if (g.rayReconstruction)
     {
@@ -317,11 +347,12 @@ auto DlssNr_Dx12::State::DeferredSrContext::Before(ID3D12GraphicsCommandList* cm
 
     const auto inputStates = DlssNr::ResolveInputStates_Dx12(interop);
     const auto arrival = inputStates.color;
-    owner.Barrier(cmd, color, arrival, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    owner.Barrier(cmd, g.edited, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+    EmitTransitions(cmd, { { color, arrival, D3D12_RESOURCE_STATE_COPY_SOURCE },
+                           { g.edited, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST } });
     CopyActiveColor(cmd, g.edited, color, *active);
-    owner.Barrier(cmd, color, D3D12_RESOURCE_STATE_COPY_SOURCE, arrival);
-    owner.Barrier(cmd, g.edited, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    EmitTransitions(
+        cmd, { { color, D3D12_RESOURCE_STATE_COPY_SOURCE, arrival },
+               { g.edited, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE } });
 
     DlssNrFrameInfo frame {};
     frame.BeforeUpscale = frame.PrivateColorCopy = true;
@@ -353,52 +384,79 @@ auto DlssNr_Dx12::State::DeferredSrContext::Before(ID3D12GraphicsCommandList* cm
         // Run consumes readable guides; restore their arrival states even when NR declines the frame.
         struct RestoreGuides
         {
-            State& owner;
             ID3D12GraphicsCommandList* cmd;
-            std::vector<std::pair<ID3D12Resource*, D3D12_RESOURCE_STATES>> resources;
-            void Read(ID3D12Resource* resource, D3D12_RESOURCE_STATES state)
+            std::pair<ID3D12Resource*, D3D12_RESOURCE_STATES> resources[2] {};
+            UINT count = 0;
+            void Add(ID3D12Resource* resource, D3D12_RESOURCE_STATES state)
             {
-                if (!resource || std::any_of(resources.begin(), resources.end(),
-                                             [resource](const auto& entry) { return entry.first == resource; }))
+                if (!resource || count >= 2)
                     return;
-                resources.emplace_back(resource, state);
-                owner.Barrier(cmd, resource, state, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                for (UINT i = 0; i < count; ++i)
+                    if (resources[i].first == resource)
+                        return;
+                resources[count++] = { resource, state };
+            }
+            void TransitionToReadable()
+            {
+                D3D12_RESOURCE_BARRIER barriers[2] {};
+                UINT n = 0;
+                for (UINT i = 0; i < count; ++i)
+                {
+                    if (resources[i].second == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+                        continue;
+                    auto& b = barriers[n++];
+                    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    b.Transition.pResource = resources[i].first;
+                    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    b.Transition.StateBefore = resources[i].second;
+                    b.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                }
+                if (n)
+                    cmd->ResourceBarrier(n, barriers);
             }
             ~RestoreGuides()
             {
-                for (auto it = resources.rbegin(); it != resources.rend(); ++it)
-                    owner.Barrier(cmd, it->first, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, it->second);
+                D3D12_RESOURCE_BARRIER barriers[2] {};
+                UINT n = 0;
+                for (UINT i = count; i > 0; --i)
+                {
+                    const auto& entry = resources[i - 1];
+                    if (entry.second == D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+                        continue;
+                    auto& b = barriers[n++];
+                    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    b.Transition.pResource = entry.first;
+                    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    b.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                    b.Transition.StateAfter = entry.second;
+                }
+                if (n)
+                    cmd->ResourceBarrier(n, barriers);
             }
-        } restore { owner, cmd };
+        } restore { cmd };
         auto read = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES state)
         {
             // A guide may alias Color. The game Color has already returned to its colour arrival state;
             // the private edited colour is readable and Run preserves it independently.
             if (resource != g.edited)
-                restore.Read(resource, resource == color ? arrival : state);
+                restore.Add(resource, resource == color ? arrival : state);
         };
         read(depth, inputStates.depth);
         read(motion, inputStates.motion);
+        restore.TransitionToReadable();
         owner.Run(cmd, g.edited, depth, motion, g.edited, frame, queue);
     }
     const bool evaluated = owner.nr.successfulDispatches != before;
     if (evaluated)
     {
         ScopedNrStateEnvelope envelope(cmd);
-        if (g.smallReadable)
-            owner.Barrier(cmd, g.residualInput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        owner.Barrier(cmd, color, arrival, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        EmitTransitions(
+            cmd, { { g.smallReadable ? g.residualInput : nullptr, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS },
+                   { color, arrival, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE } });
         bool accumulated = true;
         if (g.rayReconstruction)
         {
-            if (!g.accumulationReadable)
-            {
-                for (auto* history : g.accumulatedEdit)
-                    owner.Barrier(cmd, history, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                g.accumulationReadable = true;
-            }
             const auto motionDesc = motion->GetDesc();
             const auto motionRegion =
                 DlssNr::GuideSubrect({ unsigned(motionDesc.Width), motionDesc.Height },
@@ -407,10 +465,22 @@ auto DlssNr_Dx12::State::DeferredSrContext::Before(ID3D12GraphicsCommandList* cm
                                      0, 0);
             const unsigned next = g.accumulatedIndex ^ 1u;
             auto* history = g.accumulatedEdit[next];
-            owner.Barrier(cmd, history, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            if (motion != color)
-                owner.Barrier(cmd, motion, inputStates.motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            if (!g.accumulationReadable)
+            {
+                // Both history slots start in UAV: transition only the previous slot to SRV; `history` stays UAV.
+                EmitTransitions(cmd, { { g.accumulatedEdit[g.accumulatedIndex], D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE },
+                                       { motion != color ? motion : nullptr, inputStates.motion,
+                                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE } });
+                g.accumulationReadable = true;
+            }
+            else
+            {
+                EmitTransitions(cmd, { { history, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                         D3D12_RESOURCE_STATE_UNORDERED_ACCESS },
+                                       { motion != color ? motion : nullptr, inputStates.motion,
+                                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE } });
+            }
             DlssNrConstants accum {};
             accum.Mode = DlssNrResidualMode_Accumulate;
             accum.Width = g.w;
@@ -432,10 +502,12 @@ auto DlssNr_Dx12::State::DeferredSrContext::Before(ID3D12GraphicsCommandList* cm
             accumulated = motionRegion.valid() &&
                           g.codec->DispatchResidualPass(cmd, accum, color, g.edited,
                                                         g.accumulatedEdit[g.accumulatedIndex], motion, history);
-            if (motion != color)
-                owner.Barrier(cmd, motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, inputStates.motion);
-            owner.Barrier(cmd, history, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            EmitTransitions(cmd, { { motion != color ? motion : nullptr, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                     inputStates.motion },
+                                   { history, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE },
+                                   { accumulated ? g.edited : nullptr, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS } });
             if (accumulated)
             {
                 // Rebuild a composed input at exactly the SAME resolution. The existing carrier
@@ -446,8 +518,6 @@ auto DlssNr_Dx12::State::DeferredSrContext::Before(ID3D12GraphicsCommandList* cm
                 compose.Width = g.w;
                 compose.Height = g.h;
                 compose.TransferStrength = 1;
-                owner.Barrier(cmd, g.edited, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 accumulated = g.codec->DispatchResidualPass(cmd, compose, color, history, nullptr, nullptr, g.edited);
                 owner.Barrier(cmd, g.edited, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -480,9 +550,11 @@ auto DlssNr_Dx12::State::DeferredSrContext::Before(ID3D12GraphicsCommandList* cm
         else
             ok = g.codec->DispatchPass(cmd, encode, color, g.edited, nullptr, nullptr, nullptr, g.residualInput,
                                        nullptr);
-        owner.Barrier(cmd, color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, arrival);
-        owner.Barrier(cmd, g.residualInput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        EmitTransitions(cmd, { { color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, arrival },
+                               { g.residualInput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE },
+                               { g.edited, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS } });
         g.smallReadable = true;
         if (ok)
         {
@@ -526,8 +598,9 @@ auto DlssNr_Dx12::State::DeferredSrContext::Before(ID3D12GraphicsCommandList* cm
     {
         g.reset = true;
         Say("waiting for NR evaluation; clean SR frame retained");
+        owner.Barrier(cmd, g.edited, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
-    owner.Barrier(cmd, g.edited, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 }
 
 auto DlssNr_Dx12::State::DeferredSrContext::After(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* source,
@@ -588,41 +661,73 @@ auto DlssNr_Dx12::State::DeferredSrContext::After(ID3D12GraphicsCommandList* cmd
         return; // The finished-picture path owns composition; the game's SR output stays clean.
     }
 
-    owner.Barrier(cmd, g.residualOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     const auto arrival = cfg.OutputResourceBarrier.has_value()
                              ? (D3D12_RESOURCE_STATES) cfg.OutputResourceBarrier.value()
                              : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    owner.Barrier(cmd, pair.output, arrival, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    owner.Barrier(cmd, g.clean, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-    DlssNr::CopyActiveColor(cmd, g.clean, pair.output, { g.outW, g.outH });
-    owner.Barrier(cmd, g.clean, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    const bool outputReadable = (pair.output->GetDesc().Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0;
+    ID3D12Resource* cleanSource = pair.output;
+    D3D12_RESOURCE_STATES outputStateBeforeCopy = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    if (outputReadable)
+    {
+        // Read pair.output directly as SRV to avoid copying pair.output -> g.clean every frame.
+        EmitTransitions(cmd, { { g.residualOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE },
+                               { pair.output, arrival, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE } });
+    }
+    else
+    {
+        if (!g.clean)
+        {
+            g.clean = owner.CreateScratch(g.device, g.outputFormat, g.outW, g.outH);
+            if (!g.clean)
+            {
+                g.reset = true;
+                Say("composition failed; clean frame retained");
+                return;
+            }
+        }
+        cleanSource = g.clean;
+        outputStateBeforeCopy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        EmitTransitions(cmd, { { g.residualOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                 D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE },
+                               { pair.output, arrival, D3D12_RESOURCE_STATE_COPY_SOURCE },
+                               { g.clean, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST } });
+        DlssNr::CopyActiveColor(cmd, g.clean, pair.output, { g.outW, g.outH });
+        owner.Barrier(cmd, g.clean, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    }
+
     DlssNrConstants apply {};
     apply.Mode = DlssNrMode_ApplyResidual;
     apply.Width = g.outW;
     apply.Height = g.outH;
     apply.ResidualScale = pair.scale;
     const bool ok =
-        g.codec->DispatchPass(cmd, apply, g.clean, g.residualOutput, nullptr, nullptr, nullptr, g.composed, nullptr);
+        g.codec->DispatchPass(cmd, apply, cleanSource, g.residualOutput, nullptr, nullptr, nullptr, g.composed, nullptr);
     if (ok)
     {
-        owner.Barrier(cmd, g.composed, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        owner.Barrier(cmd, pair.output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        EmitTransitions(cmd, { { g.composed, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE },
+                               { pair.output, outputStateBeforeCopy, D3D12_RESOURCE_STATE_COPY_DEST },
+                               { !outputReadable ? g.clean : nullptr, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS },
+                               { g.residualOutput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS } });
         DlssNr::CopyActiveColor(cmd, pair.output, g.composed, { g.outW, g.outH });
-        owner.Barrier(cmd, pair.output, D3D12_RESOURCE_STATE_COPY_DEST, arrival);
-        owner.Barrier(cmd, g.composed, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        EmitTransitions(cmd, { { pair.output, D3D12_RESOURCE_STATE_COPY_DEST, arrival },
+                               { g.composed, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS } });
         Say("running: " + std::to_string(g.w) + "x" + std::to_string(g.h) + " contribution -> private " +
             g.upscaler->Name() + " -> " + std::to_string(g.outW) + "x" + std::to_string(g.outH) + "; applied after SR");
     }
     else
     {
-        owner.Barrier(cmd, pair.output, D3D12_RESOURCE_STATE_COPY_SOURCE, arrival);
+        EmitTransitions(cmd, { { pair.output, outputStateBeforeCopy, arrival },
+                               { !outputReadable ? g.clean : nullptr, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS },
+                               { g.residualOutput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS } });
         g.reset = true;
         Say("composition failed; clean frame retained");
     }
-    owner.Barrier(cmd, g.clean, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    owner.Barrier(cmd, g.residualOutput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 }
 
 auto DlssNr_Dx12::State::DeferredSrContext::ReleaseResources() -> void

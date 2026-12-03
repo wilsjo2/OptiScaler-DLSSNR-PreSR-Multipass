@@ -38,13 +38,16 @@ Processor::Processor(Gpu& g) : gpu(g) {
     pipeline.CS = {CaptureColour, sizeof(CaptureColour)};
     Check(gpu.device->CreateComputePipelineState(&pipeline, IID_PPV_ARGS(&captureColour)), "Capture colour conversion");
     D3D12_DESCRIPTOR_HEAP_DESC h{}; h.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    h.NumDescriptors = SlotCount; h.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    h.NumDescriptors = SlotCount * Gpu::kFramesInFlight; h.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     Check(gpu.device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&heap)), "NR descriptors");
     stride = gpu.device->GetDescriptorHandleIncrementSize(h.Type);
-    constants = gpu.Buffer(SlotCount / 7 * 256, D3D12_HEAP_TYPE_UPLOAD);
+    constants = gpu.Buffer((SlotCount / 7) * 256 * Gpu::kFramesInFlight, D3D12_HEAP_TYPE_UPLOAD);
+    void* mapped = nullptr; Check(constants->Map(0, nullptr, &mapped), "Map constants");
+    mappedConstants = static_cast<BYTE*>(mapped);
 }
 Processor::~Processor() {
     stages.clear();
+    if (constants && mappedConstants) { constants->Unmap(0, nullptr); mappedConstants = nullptr; }
     // Share the same fence-backed retention used by the in-game NR implementation.
     gpu.lifetime.Retire([model = std::move(runtime), nativeHosts = std::move(hosts), flow = std::move(opticalFlow), a = std::move(proxy), b = std::move(original),
         c = std::move(answer), d = std::move(output), e = std::move(depth), f = std::move(motion),
@@ -61,10 +64,10 @@ Processor::~Processor() {
     gpu.lifetime.Collect();
 }
 D3D12_CPU_DESCRIPTOR_HANDLE Processor::Cpu(UINT i) const {
-    auto h = heap->GetCPUDescriptorHandleForHeapStart(); h.ptr += SIZE_T(i) * stride; return h;
+    auto h = heap->GetCPUDescriptorHandleForHeapStart(); h.ptr += SIZE_T(gpu.FrameSlotIndex() * SlotCount + i) * stride; return h;
 }
 D3D12_GPU_DESCRIPTOR_HANDLE Processor::GpuHandle(UINT i) const {
-    auto h = heap->GetGPUDescriptorHandleForHeapStart(); h.ptr += UINT64(i) * stride; return h;
+    auto h = heap->GetGPUDescriptorHandleForHeapStart(); h.ptr += UINT64(gpu.FrameSlotIndex() * SlotCount + i) * stride; return h;
 }
 // Settings::editInterval and editLate, or what a check forces: NR_EDIT_INTERVAL=n; NR_EDIT_LATE=0/1, or "shift": a
 // variant with an interval n > 1 runs late with the interval n - 1, and one without stays as it is (so that one run
@@ -229,15 +232,16 @@ void Processor::Dispatch(UINT offset, const DlssNrConstants& s, ID3D12Resource* 
     }
     gpu.device->CreateUnorderedAccessView(target, nullptr, nullptr, Cpu(offset + 5));
     gpu.device->CreateUnorderedAccessView(keep ? keep : target, nullptr, nullptr, Cpu(offset + 6));
-    void* data = nullptr; Check(constants->Map(0, nullptr, &data), "Map constants");
-    const UINT cbOffset = (offset / 7) * 256; // Each dispatch needs its own descriptors and constants until submission completes.
-    memcpy(static_cast<char*>(data) + cbOffset, &s, sizeof(s)); constants->Unmap(0, nullptr);
+    const UINT cbOffset = (gpu.FrameSlotIndex() * (SlotCount / 7) + (offset / 7)) * 256;
+    memcpy(mappedConstants + cbOffset, &s, sizeof(s));
     auto* c = gpu.commands.Get(); ID3D12DescriptorHeap* heaps[]{heap.Get()};
     c->SetDescriptorHeaps(1, heaps); c->SetComputeRootSignature(root.Get());
-    c->SetPipelineState(s.Mode >= 11 && s.Mode <= 23 ? captureColour.Get() : shader.Get());
+    c->SetPipelineState(s.Mode >= 11 && s.Mode <= 24 ? captureColour.Get() : shader.Get());
     c->SetComputeRootDescriptorTable(0, GpuHandle(offset));
     c->SetComputeRootConstantBufferView(1, constants->GetGPUVirtualAddress() + cbOffset);
-    c->Dispatch((s.Width + 7) / 8, (s.Height + 7) / 8, 1);
+    const UINT dispatchW = s.Mode == 24 ? s.ExposureSourceWidth : s.Width;
+    const UINT dispatchH = s.Mode == 24 ? s.ExposureSourceHeight : s.Height;
+    c->Dispatch((dispatchW + 7) / 8, (dispatchH + 7) / 8, 1);
 }
 bool InstallPassBorrow() {
     NrPassBorrow::SetLog([](int level, const char* message) {
@@ -272,20 +276,25 @@ bool InstallPassBorrow() {
 }
 namespace {
 std::atomic<int> nvfp4Applied{-1};
+std::wstring EnvOnce(const wchar_t* name) {
+    const wchar_t* value = _wgetenv(name);
+    return value ? std::wstring(value) : std::wstring();
+}
 }
 void ApplyNvfp4(bool wanted, bool trained, bool everySize) {
-    if (const wchar_t* text = _wgetenv(L"NR_FFN_V2_TRAINED"); text && *text) trained = *text != L'0'; // Development override.
+    static const std::wstring envTrained = EnvOnce(L"NR_FFN_V2_TRAINED");
+    static const std::wstring envAssets = EnvOnce(L"NR_NVFP4_ASSETS");
+    static const std::wstring envMinTokens = EnvOnce(L"NR_NVFP4_MIN_TOKENS");
+    if (!envTrained.empty()) trained = envTrained[0] != L'0'; // Development override.
     const int state = wanted ? (trained ? 2 : 1) + (everySize ? 2 : 0) : 0;
     if (nvfp4Applied.exchange(state) == state) return;
     if (!wanted) { NrFfnV2::Disable(); Log("NVFP4 feed-forward: off"); return; }
     NrFfnV2::Options options; options.modelFolders = true; options.trained = trained;
-    const wchar_t* folder = _wgetenv(L"NR_NVFP4_ASSETS"); // Development override.
-    options.assets = folder && *folder ? std::filesystem::path(folder) : ExecutableDirectory() / L"nvfp4";
+    options.assets = !envAssets.empty() ? std::filesystem::path(envAssets) : ExecutableDirectory() / L"nvfp4";
     // NVIDIA Model B retains its measured size threshold. Native NVFP4 uses the selected precision at every size.
-    const wchar_t* least = _wgetenv(L"NR_NVFP4_MIN_TOKENS"); // Development override.
     // A pass-in-one model's feed-forward records are its own: the runtime's kernels would run NVIDIA's weights in their place.
-    options.minTokens = least && *least ? unsigned(wcstoul(least, nullptr, 10)) : everySize ? 0 : 2000;
-    options.nativeMinTokens = least && *least ? options.minTokens : 0;
+    options.minTokens = !envMinTokens.empty() ? unsigned(wcstoul(envMinTokens.c_str(), nullptr, 10)) : everySize ? 0 : 2000;
+    options.nativeMinTokens = !envMinTokens.empty() ? options.minTokens : 0;
     try { NrFfnV2::Enable(options); Log(std::string("NVFP4 feed-forward: on, ") + (trained ? "trained" : "first") + " weights, assets " + Narrow(options.assets.wstring())); }
     catch (const std::exception& e) { NrFfnV2::Disable(); Log(std::string("NVFP4 feed-forward unavailable: ") + e.what()); }
 }
@@ -293,17 +302,20 @@ std::string Nvfp4Status() { return NrFfnV2::Status(); }
 void ReleaseNvfp4(ID3D12Device* device) { NrFfnV2::ReleaseDevice(device); NrSwin4::ReleaseDevice(device); NrNet4::ReleaseDevice(device); NrFp8::ReleaseDevice(device); NrAmpere::ReleaseDevice(device); NrHost::ReleaseDevice(device); }
 namespace {
 // NR_AMP=1 (development, no preset yet): the FP8 presets' record sets run on the Ampere set's kernels (NrAmpere).
-bool AmpereRequested() { const wchar_t* text = _wgetenv(L"NR_AMP"); return text && *text && *text != L'0'; }
+bool AmpereRequested() {
+    static const bool requested = [] { const auto v = EnvOnce(L"NR_AMP"); return !v.empty() && v[0] != L'0'; }();
+    return requested;
+}
 void ApplyAmpere(bool wanted) {
     if (!wanted) { if (NrAmpere::Enabled()) { NrAmpere::Disable(); Log("Ampere set: off"); } return; }
     if (NrAmpere::Enabled()) return;
+    static const std::wstring envRecords = EnvOnce(L"NR_FP8_ASSETS");
+    static const std::wstring envAssets = EnvOnce(L"NR_AMP_ASSETS");
+    static const std::wstring envManifests = EnvOnce(L"NR_AMP_MANIFESTS");
     NrAmpere::Options options;
-    const wchar_t* records = _wgetenv(L"NR_FP8_ASSETS"); // The FP8 models' record sets, used unchanged.
-    options.records = records && *records ? std::filesystem::path(records) : ExecutableDirectory() / L"nvfp4" / L"fp8";
-    const wchar_t* folder = _wgetenv(L"NR_AMP_ASSETS"); // Development override: the cubins.
-    options.assets = folder && *folder ? std::filesystem::path(folder) : ExecutableDirectory() / L"nvfp4" / L"amp";
-    const wchar_t* manifests = _wgetenv(L"NR_AMP_MANIFESTS"); // Development override: amp_*_manifest.txt (default: the cubins' folder).
-    if (manifests && *manifests) options.manifests = manifests;
+    options.records = !envRecords.empty() ? std::filesystem::path(envRecords) : ExecutableDirectory() / L"nvfp4" / L"fp8";
+    options.assets = !envAssets.empty() ? std::filesystem::path(envAssets) : ExecutableDirectory() / L"nvfp4" / L"amp";
+    if (!envManifests.empty()) options.manifests = envManifests;
     try { NrAmpere::FromEnvironment(options); NrAmpere::Enable(options); }
     catch (const std::exception& e) { throw std::runtime_error(std::string("The Ampere set (NR_AMP=1) cannot be loaded: ") + e.what()); }
 }
@@ -312,9 +324,9 @@ void ApplyFp8(bool wanted) {
     ApplyAmpere(wanted && AmpereRequested());
     if (!wanted) { if (NrFp8::Enabled()) { NrFp8::Disable(); Log("FP8 models: off"); } return; }
     if (NrFp8::Enabled()) return;
+    static const std::wstring envFolder = EnvOnce(L"NR_FP8_ASSETS");
     NrFp8::Options options;
-    const wchar_t* folder = _wgetenv(L"NR_FP8_ASSETS"); // Development override.
-    options.assets = folder && *folder ? std::filesystem::path(folder) : ExecutableDirectory() / L"nvfp4" / L"fp8";
+    options.assets = !envFolder.empty() ? std::filesystem::path(envFolder) : ExecutableDirectory() / L"nvfp4" / L"fp8";
     try { NrFp8::Enable(options); }
     catch (const std::exception& e) { throw std::runtime_error(std::string("The FP8 pass-in-one models cannot be loaded: ") + e.what()); }
 }
@@ -329,15 +341,17 @@ bool nvfp4SwinSets = false;
 }
 void ApplyNvfp4Swin(unsigned widths, unsigned long long layers, unsigned twoTerms, unsigned trained, bool sets) {
     std::lock_guard guard(nvfp4SwinMutex);
-    if (const wchar_t* text = _wgetenv(L"NR_SWIN4_TRAINED"); text && *text) trained = *text != L'0'; // Development override.
-    if (const wchar_t* text = _wgetenv(L"NR_SWIN4_SET"); text && *text) trained = unsigned(_wtoi(text)); // Development override: the weight set.
+    static const std::wstring envTrained = EnvOnce(L"NR_SWIN4_TRAINED");
+    static const std::wstring envSet = EnvOnce(L"NR_SWIN4_SET");
+    static const std::wstring envAssets = EnvOnce(L"NR_SWIN4_ASSETS");
+    if (!envTrained.empty()) trained = envTrained[0] != L'0'; // Development override.
+    if (!envSet.empty()) trained = unsigned(_wtoi(envSet.c_str())); // Development override: the weight set.
     if (nvfp4SwinSet && widths == nvfp4SwinWidths && layers == nvfp4SwinLayers && twoTerms == nvfp4SwinTwo && trained == nvfp4SwinTrained && sets == nvfp4SwinSets) return;
     nvfp4SwinSet = true; nvfp4SwinWidths = widths; nvfp4SwinLayers = layers; nvfp4SwinTwo = twoTerms; nvfp4SwinTrained = trained; nvfp4SwinSets = sets;
     // (A set from 2 on may leave blocks out or bring records for the runtime's own kernels: it is in use at any width selection.)
     if (!widths && trained < 2 && !sets) { NrSwin4::Disable(); Log("NVFP4 fused blocks: off"); return; }
     NrSwin4::Options options;
-    const wchar_t* folder = _wgetenv(L"NR_SWIN4_ASSETS"); // Development override.
-    options.assets = folder && *folder ? std::filesystem::path(folder) : ExecutableDirectory() / L"nvfp4" / L"swin4";
+    options.assets = !envAssets.empty() ? std::filesystem::path(envAssets) : ExecutableDirectory() / L"nvfp4" / L"swin4";
     options.widths = widths; options.layers = layers; options.twoTerms = twoTerms; options.set = trained;
     try { NrSwin4::Enable(options); Log(std::format("NVFP4 fused blocks: on, widths mask {}, blocks {:x}, {} weights, assets {}", widths, layers, trained == 0 ? std::string("first") : trained == 1 ? std::string("trained") : "set " + std::to_string(trained), Narrow(options.assets.wstring()))); }
     catch (const std::exception& e) { NrSwin4::Disable(); Log(std::string("NVFP4 fused blocks unavailable: ") + e.what()); }
@@ -351,7 +365,9 @@ std::string nvfp4NetText;
 }
 void ApplyNvfp4Net(unsigned split, unsigned vit, unsigned prepost, const std::string& text, unsigned trained) {
     std::lock_guard guard(nvfp4NetMutex);
-    if (const wchar_t* forced = _wgetenv(L"NR_NET4_TRAINED"); forced && *forced) trained = unsigned(_wtoi(forced)); // Development override.
+    static const std::wstring envTrained = EnvOnce(L"NR_NET4_TRAINED");
+    static const std::wstring envAssets = EnvOnce(L"NR_NET4_ASSETS");
+    if (!envTrained.empty()) trained = unsigned(_wtoi(envTrained.c_str())); // Development override.
     if (nvfp4NetSet && split == nvfp4NetMasks[0] && vit == nvfp4NetMasks[1] && prepost == nvfp4NetMasks[2] && trained == nvfp4NetMasks[3] && text == nvfp4NetText) return;
     nvfp4NetSet = true; nvfp4NetMasks[0] = split; nvfp4NetMasks[1] = vit; nvfp4NetMasks[2] = prepost; nvfp4NetMasks[3] = trained; nvfp4NetText = text;
     NrNet4::Options options;
@@ -361,8 +377,7 @@ void ApplyNvfp4Net(unsigned split, unsigned vit, unsigned prepost, const std::st
     options.family[NrNet4::Split].groups = split & 63; options.family[NrNet4::Vit].groups = vit & 7; options.family[NrNet4::PrePost].groups = prepost & 3;
     options.family[NrNet4::Split].trained = (trained & 1) != 0; options.family[NrNet4::Vit].trained = (trained & 2) != 0;
     if (!options.Any()) { NrNet4::Disable(); Log("NVFP4 network: off"); return; }
-    const wchar_t* folder = _wgetenv(L"NR_NET4_ASSETS"); // Development override.
-    options.assets = folder && *folder ? std::filesystem::path(folder) : ExecutableDirectory() / L"nvfp4";
+    options.assets = !envAssets.empty() ? std::filesystem::path(envAssets) : ExecutableDirectory() / L"nvfp4";
     try { NrNet4::Enable(options); Log(std::format("NVFP4 network: on, split {} transformer {} input/output {}, trained weights {}, settings \"{}\", assets {}", split, vit, prepost, trained, text, Narrow(options.assets.wstring()))); }
     catch (const std::exception& e) { NrNet4::Disable(); Log(std::string("NVFP4 network unavailable: ") + e.what()); }
 }
@@ -430,12 +445,17 @@ void Processor::Evaluate(ID3D12Resource* colour, ID3D12Resource* depthGuide, ID3
         if (!host || host->Width() != w || host->Height() != h || host->Set() != hostSet || hostModels[slot] != chosen) {
             if (host) gpu.lifetime.Retire([previous = std::move(host)] {});
             try {
-                const wchar_t* folder = _wgetenv(L"NR_INT8_ASSETS"); // Development override.
-                const wchar_t* fourBitFolder = _wgetenv(L"NR_NVFP4_ASSETS");
+                static const std::wstring folder = EnvOnce(L"NR_INT8_ASSETS"); // Development override.
+                static const std::wstring fourBitFolder = EnvOnce(L"NR_NVFP4_ASSETS");
+                static const std::wstring fp8Folder = EnvOnce(L"NR_FP8_ASSETS");
+                static const std::wstring hostAssets = EnvOnce(L"NR_HOST_ASSETS");
+                static const std::wstring hostPlan = EnvOnce(L"NR_HOST_PLAN");
+                const bool hostEnvOverride = !hostAssets.empty() || !hostPlan.empty();
                 auto options = model.backend == NrPassRuntime::Backend::Nvfp4 ?
-                    NrHost::FourBitOptions(fourBitFolder && *fourBitFolder ? std::filesystem::path(fourBitFolder) : ExecutableDirectory() / L"nvfp4", true) :
-                    isInt8 ? NrHost::Int8Options(folder && *folder ? std::filesystem::path(folder) : ExecutableDirectory() / L"nvfp4" / L"int8")
-                                                  : NrHost::FromEnvironment(ExecutableDirectory());
+                    NrHost::FourBitOptions(!fourBitFolder.empty() ? std::filesystem::path(fourBitFolder) : ExecutableDirectory() / L"nvfp4", true) :
+                    isInt8 ? NrHost::Int8Options(!folder.empty() ? std::filesystem::path(folder) : ExecutableDirectory() / L"nvfp4" / L"int8") :
+                    hostEnvOverride ? NrHost::FromEnvironment(ExecutableDirectory()) :
+                    NrHost::Fp8Options(!fp8Folder.empty() ? std::filesystem::path(fp8Folder) : ExecutableDirectory() / L"nvfp4" / L"fp8");
                 host = NrPassRuntime::CreateTrackedHost(gpu.device.Get(), model, std::move(options), w, h);
                 hostModels[slot] = chosen;
             }
@@ -484,6 +504,14 @@ void Processor::Evaluate(ID3D12Resource* colour, ID3D12Resource* depthGuide, ID3
     checkFp8();
 }
 ID3D12Resource* Processor::RunLegacy(ID3D12Resource* input, const Settings& s, bool hdr, bool resetHistory, float desktopWhitePoint, float frameTimeMs, int processedFps, int outputFps) {
+    // Consume optional direct UAV backbuffer target (eligible only when no HDR tuning, no foveation preview, no stage chain).
+    ID3D12Resource* const writeDirect = (!modelStage && !composeOnly && !advanced && !s.showFoveation) ? directTarget : nullptr;
+    directTarget = nullptr;
+    const bool compareLabels = s.compare >= 2 && s.compareLabels && s.debugView == 0 && s.enabled && s.strength != 0;
+    const bool tuneHdr = hdr && s.enabled && s.strength != 0 && s.applyModel && !s.previewSkin && s.debugView == 0 &&
+        s.compare != 1 && (s.peakBrightnessNits > 0 || s.blackLevelNits != 0);
+    ID3D12Resource* const finalTarget = (writeDirect && !tuneHdr) ? writeDirect : output.Get();
+    const bool usingDirect = finalTarget == writeDirect;
     // Colour and signed edits are different DLSS inputs; never reuse one history for the other.
     resetHistory |= privateDlss && lastTransfer != s.transfer;
     lastTransfer = s.transfer;
@@ -496,22 +524,26 @@ ID3D12Resource* Processor::RunLegacy(ID3D12Resource* input, const Settings& s, b
         if (!heldInput) heldInput = gpu.Texture(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_COMMON);
         if (!heldValid) {
             auto* c = gpu.commands.Get();
-            Barrier(c, input, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            Barrier(c, heldInput.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            BarrierBatch pre;
+            pre.Transition(input, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            pre.Transition(heldInput.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            pre.Flush(c);
             c->CopyResource(heldInput.Get(), input);
-            Barrier(c, input, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-            Barrier(c, heldInput.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+            BarrierBatch post;
+            post.Transition(input, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+            post.Transition(heldInput.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+            post.Flush(c);
             heldValid = true; resetHistory = true;
         }
         input = heldInput.Get();
     }
     const bool sdr = !modelStage && (s.inputColour == 1 || (s.inputColour == 0 && !hdr));
-    if (sdr && !preparedProxy && !sdrInput) sdrInput = gpu.Texture(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT);
     if (sdr && !sdrOutput) sdrOutput = gpu.Texture(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT);
     const float whitePoint = s.referenceWhiteNits > 0 ? s.referenceWhiteNits / 80.0f :
         desktopWhitePoint > 0 ? desktopWhitePoint : hdr ? 203.0f / 80.0f : 1.0f;
     ID3D12Resource* vectors = motion.Get(); bool reset = true;
     bool ownFlow = false; // this call estimated the motion itself: opticalFlow's cut counter is this frame's
+    bool inputIsSrv = false;
     gpu.Time(GpuStage::InputMotion);
     if (!composeOnly && s.estimateMotion && s.enabled && s.strength != 0 && s.compare != 1) {
         if (sharedMotionVectors) {
@@ -523,6 +555,7 @@ ID3D12Resource* Processor::RunLegacy(ID3D12Resource* input, const Settings& s, b
         } else {
             auto* motionInput = chainMotionInput ? chainMotionInput : input;
             Barrier(gpu.commands.Get(), motionInput, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            if (motionInput == input) inputIsSrv = true;
             if (flowInput) {
                 DlssNrConstants down{}; down.Mode = DlssNrMode_Downsample; down.Width = modelWidth; down.Height = modelHeight;
                 if (s.modelScale > 100) scaling->Run(2, motionInput, flowInput.Get(), s.downscaler, true);
@@ -533,8 +566,10 @@ ID3D12Resource* Processor::RunLegacy(ID3D12Resource* input, const Settings& s, b
             reset = opticalFlow->Estimate(flowInput ? flowInput.Get() : motionInput,
                 resetHistory || lastTone != s.tone || lastHdr != hdr || lastSdr != sdr || lastWhitePoint != whitePoint,
                 s.motionZeroBias);
-            if (flowInput) Barrier(gpu.commands.Get(), flowInput.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            Barrier(gpu.commands.Get(), motionInput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+            BarrierBatch afterFlow;
+            if (flowInput) afterFlow.Transition(flowInput.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            if (motionInput != input) afterFlow.Transition(motionInput, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+            afterFlow.Flush(gpu.commands.Get());
             vectors = opticalFlow->Vectors(); ownFlow = true;
             static const bool logCuts = _wgetenv(L"NR_EDIT_LOG") != nullptr;
             if (logCuts) fprintf(stderr, "cut count of the frame before: %u (a cut needs more than %u)\n", opticalFlow->lastCutCount, opticalFlow->lastCutLimit);
@@ -578,38 +613,62 @@ ID3D12Resource* Processor::RunLegacy(ID3D12Resource* input, const Settings& s, b
     historyReset = reset;
     gpu.Time(GpuStage::InputMotion, true);
     auto* c = gpu.commands.Get();
-    if (outputReadable) Barrier(c, output.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (!usingDirect && outputReadable) {
+        Barrier(c, output.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        outputReadable = false;
+    }
     if (!s.enabled || s.compare == 1 || s.strength == 0) {
-        Barrier(c, input, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        Barrier(c, output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-        c->CopyResource(output.Get(), input);
-        Barrier(c, output.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        BarrierBatch preCopy;
+        preCopy.Transition(input, inputIsSrv ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        preCopy.Transition(finalTarget, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+        preCopy.Flush(c);
+        c->CopyResource(finalTarget, input);
+        BarrierBatch postCopy;
+        postCopy.Transition(input, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        postCopy.Transition(finalTarget, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        postCopy.Flush(c);
+        inputIsSrv = false;
     } else {
         gpu.Time(GpuStage::Encode);
-        Barrier(c, input, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (!inputIsSrv) {
+            Barrier(c, input, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            inputIsSrv = true;
+        }
+        // When not a model stage (RunChain::extend reads stage.original), skip writing gKeep and bind immutable input/proxy directly.
+        const bool skipKeep = !modelStage;
+        ID3D12Resource* const encodeTarget = fullProxy ? fullProxy.Get() : proxy.Get();
+        bool fullProxyIsSrv = false;
         DlssNrConstants p{}; p.Mode = DlssNrMode_Encode; p.Width = width; p.Height = height;
         p.WhitePoint = whitePoint;
         p.ReversibleMode = modelStage ? 2u : s.HdrMode(); // Raw stage replace avoids applying final controls between passes.
-        if (sdr && !preparedProxy) {
-            p.Mode = 11;
-            Dispatch(49, p, input, nullptr, nullptr, sdrInput.Get(), nullptr);
-            Barrier(c, sdrInput.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (!preparedProxy) {
+            if (sdr) {
+                // Single-pass SDR encode directly into encodeTarget (proxy at 100%, fullProxy at subnative/foveated).
+                p.Mode = 11;
+                Dispatch(49, p, input, nullptr, nullptr, encodeTarget, nullptr);
+            } else {
+                p.Mode = clampStageInput ? 19u : DlssNrMode_Encode;
+                p.Passthrough = (modelStage ? 1u : 0u) | (skipKeep ? 2u : 0u);
+                Dispatch(0, p, input, nullptr, nullptr, encodeTarget, skipKeep ? nullptr : original.Get());
+            }
         }
-        p.Mode = clampStageInput ? 19u : DlssNrMode_Encode; p.Passthrough = sdr || modelStage ? 1u : 0u;
-        if (!preparedProxy)
-            Dispatch(0, p, sdr ? sdrInput.Get() : input, nullptr, nullptr, fullProxy ? fullProxy.Get() : proxy.Get(), original.Get());
+        p.Mode = DlssNrMode_Encode;
+        p.Passthrough = (sdr || modelStage ? 1u : 0u) | (skipKeep ? 2u : 0u);
         p.Width = modelWidth; p.Height = modelHeight;
         const DlssNrConstants modelConstants = p;
         if (fullProxy && !spatialLayout.active) {
             Barrier(c, fullProxy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            fullProxyIsSrv = true;
             p.Mode = DlssNrMode_Downsample;
             if (s.modelScale > 100) scaling->Run(0, fullProxy.Get(), proxy.Get(), s.downscaler, true);
             else if (!reuseField || lateDue) Dispatch(21, p, fullProxy.Get(), nullptr, nullptr, proxy.Get(), nullptr);
-            Barrier(c, fullProxy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
+        BarrierBatch postEncode;
         if (!spatialLayout.active && !preparedProxy)
-            Barrier(c, proxy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        Barrier(c, original.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            postEncode.Transition(proxy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (!skipKeep && !preparedProxy)
+            postEncode.Transition(original.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        postEncode.Flush(c);
         gpu.Time(GpuStage::Encode, true);
         gpu.Time(GpuStage::NR);
         std::array<NrPassBorrow::Cut, Settings::MaxPasses> cuts{}; unsigned evaluations = 0;
@@ -702,20 +761,31 @@ ID3D12Resource* Processor::RunLegacy(ID3D12Resource* input, const Settings& s, b
                 return DlssNr::Spatial::MakeConstants(spatialLayout, mode, regions,
                     float(width) / modelWidth, float(height) / modelHeight, width, height);
             };
-            Barrier(c, fullProxy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            if (!fullProxyIsSrv) {
+                Barrier(c, fullProxy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                fullProxyIsSrv = true;
+            }
             spatialShader->Dispatch(0, make(100), fullProxy.Get(), nullptr, nullptr, packedProxy.Get());
             spatialShader->Dispatch(1, make(101), fullProxy.Get(), depth.Get(), vectors, packedDepth.Get(), packedMotion.Get());
-            for (auto* r : {packedProxy.Get(), packedDepth.Get(), packedMotion.Get()})
-                Barrier(c, r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            {
+                BarrierBatch packDone;
+                for (auto* r : {packedProxy.Get(), packedDepth.Get(), packedMotion.Get()})
+                    packDone.Transition(r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                packDone.Flush(c);
+            }
             const UINT sw = spatialLayout.modelW, sh = spatialLayout.modelH;
             const auto [packedFinal, packedWritten] = runPasses(packedProxy.Get(), packedPassInput.Get(), packedAnswer.Get(),
                 packedReapplied, packedDepth.Get(), packedMotion.Get(), sw, sh);
             spatialShader->Dispatch(2, make(102), packedProxy.Get(), packedFinal, nullptr, proxy.Get(), answer.Get());
-            for (auto* r : {packedProxy.Get(), packedDepth.Get(), packedMotion.Get(), packedAnswer.Get(), fullProxy.Get()})
-                Barrier(c, r, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            if (packedWritten) Barrier(c, packedReapplied.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            Barrier(c, proxy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            Barrier(c, answer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            {
+                BarrierBatch unpackDone;
+                for (auto* r : {packedProxy.Get(), packedDepth.Get(), packedMotion.Get(), packedAnswer.Get()})
+                    unpackDone.Transition(r, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                if (packedWritten) unpackDone.Transition(packedReapplied.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                unpackDone.Transition(proxy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                unpackDone.Transition(answer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                unpackDone.Flush(c);
+            }
         } else if (reuseField) {
             // No model on this frame. (The answer's state as an evaluation leaves it, for the barriers below.)
             Barrier(c, answer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -750,8 +820,13 @@ ID3D12Resource* Processor::RunLegacy(ID3D12Resource* input, const Settings& s, b
         const bool edgeAware = transfer == 2 && resizeInput;
         if (!externalAnswer && nativeAnswer && !resizeInput) {
             scaling->Run(1, modelAnswer, nativeAnswer.Get(), s.downscaler, false);
-            Barrier(c, nativeAnswer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            Barrier(c, fullProxy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            BarrierBatch b;
+            b.Transition(nativeAnswer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            if (fullProxy && !fullProxyIsSrv) {
+                b.Transition(fullProxy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                fullProxyIsSrv = true;
+            }
+            b.Flush(c);
             modelAnswer = nativeAnswer.Get(); resolveProxy = fullProxy.Get();
         }
         if (!externalAnswer && resizeInput && !edgeAware) {
@@ -779,7 +854,10 @@ ID3D12Resource* Processor::RunLegacy(ID3D12Resource* input, const Settings& s, b
             gpu.Time(GpuStage::Transfer);
             // (a 100 % pass has no separate full-size input: the model's own is it, and is readable already)
             ID3D12Resource* base = fullProxy ? fullProxy.Get() : proxy.Get();
-            if (fullProxy) Barrier(c, fullProxy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            if (fullProxy && !fullProxyIsSrv) {
+                Barrier(c, fullProxy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                fullProxyIsSrv = true;
+            }
             auto restore = p; restore.Mode = 17; restore.Width = width; restore.Height = height;
             // A kept edit follows the picture: this frame's motion vectors, times the frames since the edit was made
             // (ModelResize.hlsli reads them from the third input when DebugView is not 0). NR_EDIT_FOLLOW=0: off.
@@ -791,14 +869,19 @@ ID3D12Resource* Processor::RunLegacy(ID3D12Resource* input, const Settings& s, b
             restore.CompareMode = cutCount ? opticalFlow->lastCutLimit / kEditCutDivisor : 0;
             if (cutCount) Barrier(c, cutCount, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             Dispatch(84, restore, field, base, followMotion ? vectors : resizeInput.Get(), nativeAnswer.Get(), nullptr, cutCount);
-            if (cutCount) Barrier(c, cutCount, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            Barrier(c, nativeAnswer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            {
+                BarrierBatch afterRestore;
+                if (cutCount) afterRestore.Transition(cutCount, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                afterRestore.Transition(nativeAnswer.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                afterRestore.Transition(resizeInput.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                afterRestore.Flush(c);
+            }
             gpu.Time(GpuStage::Transfer, true);
-            Barrier(c, resizeInput.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             modelAnswer = nativeAnswer.Get(); resolveProxy = base;
         }
         gpu.Time(GpuStage::Resolve);
         p.Mode = DlssNrMode_Resolve; p.ApplyModel = s.applyModel; p.TransferStrength = s.strength; p.ColourStrength = s.colourStrength;
+        p.Passthrough = (sdr || modelStage ? 1u : 0u) | (skipKeep ? 2u : 0u);
         // Development override (the lab's checkers have no control for it): the Colour strength slider's value.
         static const float forcedColour = [] { const wchar_t* v = _wgetenv(L"NR_COLOUR_STRENGTH"); return v && *v ? std::clamp(float(_wtof(v)), 0.f, 4.f) : -1.f; }();
         if (forcedColour >= 0) p.ColourStrength = forcedColour;
@@ -824,31 +907,39 @@ ID3D12Resource* Processor::RunLegacy(ID3D12Resource* input, const Settings& s, b
             Barrier(c, against, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             resolveProxy = against; p.CompareMode = 0;
         }
-        Dispatch(7, p, resolveProxy, modelAnswer, original.Get(), sdr ? sdrOutput.Get() : output.Get(), nullptr);
-        if (against) Barrier(c, against, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        ID3D12Resource* const resolveOriginal = sdr ? (preparedProxy ? preparedProxy : encodeTarget)
+                                                    : (skipKeep ? input : original.Get());
+        Dispatch(7, p, resolveProxy, modelAnswer, resolveOriginal, sdr ? sdrOutput.Get() : finalTarget, nullptr);
         if (sdr) {
             Barrier(c, sdrOutput.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
             p.Mode = 12;
-            Dispatch(56, p, sdrOutput.Get(), input, preparedProxy ? preparedProxy : sdrInput.Get(), output.Get(), nullptr);
-            Barrier(c, sdrOutput.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            if (!preparedProxy) Barrier(c, sdrInput.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            Dispatch(56, p, sdrOutput.Get(), input, resolveOriginal, finalTarget, nullptr);
         }
-        if (privateDlss) {
-            Barrier(c, enlarged.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            Barrier(c, boundedDlss.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        {
+            BarrierBatch postResolve;
+            if (against) postResolve.Transition(against, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            if (sdr) postResolve.Transition(sdrOutput.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            if (privateDlss) {
+                postResolve.Transition(enlarged.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                postResolve.Transition(boundedDlss.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            }
+            if (nativeAnswer && !edgeAware)
+                postResolve.Transition(nativeAnswer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            if (fullProxyIsSrv)
+                postResolve.Transition(fullProxy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            if (!preparedProxy) postResolve.Transition(proxy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            if (!skipKeep && !preparedProxy) postResolve.Transition(original.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            if (!externalAnswer) postResolve.Transition(answer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            if (reappliedWritten) postResolve.Transition(reapplied.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            if (steadyUsed) postResolve.Transition(steadyAnswer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            if (halo) postResolve.Transition(filteredAnswer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            if (inputIsSrv) {
+                postResolve.Transition(input, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+                inputIsSrv = false;
+            }
+            postResolve.Flush(c);
         }
-        if (nativeAnswer && !edgeAware) {
-            Barrier(c, nativeAnswer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            if (fullProxy) Barrier(c, fullProxy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        }
-        if (!preparedProxy) Barrier(c, proxy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        Barrier(c, original.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        if (!externalAnswer) Barrier(c, answer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        if (reappliedWritten) Barrier(c, reapplied.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        if (steadyUsed) Barrier(c, steadyAnswer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         steadyApplied = steadyUsed;
-        if (halo) Barrier(c, filteredAnswer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        Barrier(c, output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
         gpu.Time(GpuStage::Resolve, true);
         if (lateDue) {
             // The picture above is complete. Now the model's evaluation of this frame: its edit serves the frames
@@ -883,26 +974,30 @@ ID3D12Resource* Processor::RunLegacy(ID3D12Resource* input, const Settings& s, b
             auto make = p; make.Mode = 16; make.Transfer = transfer;
             Dispatch(35, make, proxy.Get(), lateModel, nullptr, resizeInput.Get(), nullptr);
             gpu.Time(GpuStage::Transfer, true);
-            Barrier(c, proxy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            Barrier(c, answer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            if (lateWritten) Barrier(c, reapplied.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            if (lateHalo) Barrier(c, filteredAnswer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            if (lateSteady) { Barrier(c, steadyAnswer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS); steadyApplied = true; }
+            {
+                BarrierBatch postLate;
+                postLate.Transition(proxy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                postLate.Transition(answer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                if (lateWritten) postLate.Transition(reapplied.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                if (lateHalo) postLate.Transition(filteredAnswer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                if (lateSteady) { postLate.Transition(steadyAnswer.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS); steadyApplied = true; }
+                postLate.Flush(c);
+            }
             fieldAge = 0; // (counted from the frame the edit was made for)
             if (split) { gpu.EndLate(); c = gpu.commands.Get(); }
         }
     }
-    Barrier(c, input, (!s.enabled || s.compare == 1 || s.strength == 0) ? D3D12_RESOURCE_STATE_COPY_SOURCE :
-        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-    outputReadable = true;
-    const bool compareLabels = s.compare >= 2 && s.compareLabels && s.debugView == 0 && s.enabled && s.strength != 0;
-    const bool tuneHdr = hdr && s.enabled && s.strength != 0 && s.applyModel && !s.previewSkin && s.debugView == 0 &&
-        s.compare != 1 && (s.peakBrightnessNits > 0 || s.blackLevelNits != 0);
-    if (compareLabels || processedFps >= 0 || tuneHdr) {
+    if (inputIsSrv) {
+        Barrier(c, input, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        inputIsSrv = false;
+    }
+    if (tuneHdr) {
         gpu.Time(GpuStage::HdrLabels);
         if (!labelled) labelled = gpu.Texture(width, height, DXGI_FORMAT_R16G16B16A16_FLOAT);
-        if (labelsReadable) Barrier(c, labelled.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        Barrier(c, output.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        BarrierBatch preLabel;
+        if (labelsReadable) preLabel.Transition(labelled.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        preLabel.Transition(output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        preLabel.Flush(c);
         DlssNrConstants label{}; label.Mode = 13; label.Width = width; label.Height = height;
         label.WhitePoint = whitePoint; label.DebugScale = s.labelScale;
         // Mode 13: one FPS value, or separate real-input / FG-output values.
@@ -910,14 +1005,66 @@ ID3D12Resource* Processor::RunLegacy(ID3D12Resource* input, const Settings& s, b
         label.CompareZoom = static_cast<float>(processedFps); label.TransferStrength = static_cast<float>(outputFps);
         label.CompareMode = s.compare == 3 ? 1 : s.compare == 2 ? 2 : 0;
         label.ApplyModel = compareLabels; label.CompareSplit = s.compareSplit; label.CompareSwap = s.compareSwap;
-        label.Passthrough = !tuneHdr; label.MaxRatio = s.peakBrightnessNits / 80; label.ColourStrength = s.blackLevelNits / 80;
+        label.Passthrough = 0; label.MaxRatio = s.peakBrightnessNits / 80; label.ColourStrength = s.blackLevelNits / 80;
         label.MvScaleX = s.compareZoom;
         Dispatch(70, label, output.Get(), nullptr, nullptr, labelled.Get(), nullptr);
-        Barrier(c, output.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        Barrier(c, labelled.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        BarrierBatch postLabel;
+        postLabel.Transition(output.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        postLabel.Transition(labelled.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        postLabel.Flush(c);
         gpu.Time(GpuStage::HdrLabels, true);
-        labelsReadable = true; return labelled.Get();
+        outputReadable = true; labelsReadable = true; return labelled.Get();
     }
-    return output.Get();
+    if (compareLabels || processedFps >= 0) {
+        // In-place bounded rect dispatch (Mode 24) directly on finalTarget: eliminates the full-res 66 MB labelled copy!
+        gpu.Time(GpuStage::HdrLabels);
+        BarrierBatch uavSync; uavSync.Uav(finalTarget); uavSync.Flush(c);
+        DlssNrConstants label{}; label.Mode = 24; label.Width = width; label.Height = height;
+        label.WhitePoint = whitePoint; label.DebugScale = s.labelScale;
+        label.CompareZoom = static_cast<float>(processedFps); label.TransferStrength = static_cast<float>(outputFps);
+        label.CompareMode = s.compare == 3 ? 1 : s.compare == 2 ? 2 : 0;
+        label.CompareSplit = s.compareSplit; label.CompareSwap = s.compareSwap;
+        label.Passthrough = 1; label.MvScaleX = s.compareZoom;
+        ID3D12Resource* const dummySrv = depth ? depth.Get() : input;
+        if (compareLabels && label.CompareMode != 0) {
+            const float boundary = label.CompareMode == 1 ? 0.5f : s.compareSplit;
+            const int scale = std::max(1, int(std::lround(s.labelScale * 2.0f)));
+            const int rectH = 11 * scale;
+            for (int side = 0; side < 2; ++side) {
+                const bool left = side == 0;
+                const bool orig = left != (s.compareSwap != 0);
+                const float lo = left ? 0.0f : boundary * width;
+                const float hi = left ? boundary * width : float(width);
+                const int count = orig ? 8 : 2;
+                const int rectW = (count * 6 + 4) * scale;
+                if (hi - lo < rectW) continue;
+                const int posX = std::max(0, int((lo + hi - rectW) * 0.5f));
+                const int posY = 12;
+                if (posX >= int(width) || posY >= int(height)) continue;
+                auto cl = label;
+                cl.ApplyModel = 1; cl.DebugView = 0;
+                cl.GuideWidth = UINT(posX); cl.GuideHeight = UINT(posY);
+                cl.ExposureSourceWidth = std::min(width - UINT(posX), UINT(rectW));
+                cl.ExposureSourceHeight = std::min(height - UINT(posY), UINT(rectH));
+                Dispatch(side == 0 ? LabelSlot1 : LabelSlot2, cl, dummySrv, nullptr, nullptr, finalTarget, nullptr);
+            }
+            if (processedFps >= 0) { BarrierBatch mid; mid.Uav(finalTarget); mid.Flush(c); }
+        }
+        if (processedFps >= 0 && width > 12 && height > 12) {
+            auto fl = label;
+            fl.ApplyModel = 0;
+            fl.DebugView = outputFps >= 0 ? 2 : 1;
+            fl.GuideWidth = 12; fl.GuideHeight = 12;
+            fl.ExposureSourceWidth = std::min(width - 12, 160u);
+            fl.ExposureSourceHeight = std::min(height - 12, 40u);
+            Dispatch(70, fl, dummySrv, nullptr, nullptr, finalTarget, nullptr);
+        }
+        gpu.Time(GpuStage::HdrLabels, true);
+    }
+    if (!usingDirect) {
+        Barrier(c, output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        outputReadable = true;
+    }
+    return finalTarget;
 }
 }

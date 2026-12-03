@@ -64,7 +64,13 @@ public:
         while (auto next = pool.TryGetNextFrame()) {
             ++receivedFrames; if (held) held.Close(); held = std::move(next);
         }
-        if (!held) { WaitForSingleObject(arrived->value, 10); return false; }
+        if (!held) {
+            if (WaitForSingleObject(arrived->value, 10) != WAIT_OBJECT_0) return false;
+            while (auto next = pool.TryGetNextFrame()) {
+                ++receivedFrames; if (held) held.Close(); held = std::move(next);
+            }
+            if (!held) return false;
+        }
         const auto extent = held.ContentSize();
         if (extent.Width <= 0 || extent.Height <= 0) return false;
         if (extent.Width != size.Width || extent.Height != size.Height) {

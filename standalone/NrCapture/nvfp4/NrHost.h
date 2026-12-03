@@ -7,7 +7,7 @@
 // Cinematic styles). Codes: sm86 / sm120 (.sm86.cubin / .sm120.cubin), sm86ptx (.sm86.ptx.fatbin, the RTX 30 code
 // compiled by the driver; lab only), nvidia (NVIDIA's own cubins as a lab reference; lab only, never shipped).
 //
-// Environment: NR_HOST=1 on / 0 off (unset: on for RTX 30 and 40, where NVIDIA's runtime refuses the GPU); NR_HOST_ASSETS
+// Environment: NR_HOST=1 on / 0 off (unset: on by default for RTX 30, 40 and 50); NR_HOST_ASSETS
 // kernel folders (default <exe>/nvfp4/host, where the plan also is); NR_HOST_CODE default code (default: the GPU's
 // own: sm86 on RTX 30 and 40, sm120 on RTX 50); NR_HOST_PLAN plan file; NR_FP8_ASSETS records (as NrFp8);
 // NR_HOST_LAB=1 allows lab-only codes; NR_HOST_BARRIERS=all a UAV barrier before every launch; NR_HOST_LAYOUT=3108 the
@@ -46,12 +46,14 @@ struct Options {
 };
 // NR_HOST_* keys; throws on malformed values. `exeDir` gives the defaults (<exe>/nvfp4/host/...).
 Options FromEnvironment(const std::filesystem::path& exeDir);
-// NR_HOST=1 on, NR_HOST=0 off; unset: on for RTX 30 and 40 (NVIDIA's runtime refuses them), off elsewhere.
+// NR_HOST=1 on, NR_HOST=0 off; unset: on by default (RTX 30, 40 and 50).
 bool Requested(ID3D12Device* device = nullptr);
 // NVFP4 on RTX 50. Standalone Original can select an FP8 equivalent for individual layers.
 Options FourBitOptions(const std::filesystem::path& assets, bool allowMixedOriginal);
 // INT8 uses the GPU's architecture and the kernels, plan and quantized records in int8/.
 Options Int8Options(const std::filesystem::path& folder);
+// FP8 uses the GPU's architecture and the kernels, plan and FP8 records in fp8/.
+Options Fp8Options(const std::filesystem::path& folder);
 
 class Host {
 public:

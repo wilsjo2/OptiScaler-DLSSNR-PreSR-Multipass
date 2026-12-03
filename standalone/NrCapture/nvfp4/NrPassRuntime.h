@@ -38,8 +38,8 @@ struct Model
     unsigned weights;
 };
 
-// Both applications use the same selection at creation and evaluation. Standalone can also run FP8 on its own host.
-inline Model Select(unsigned preset, bool hostFp8 = false)
+// Both applications use the same selection at creation and evaluation. FP8 pass-in-one models run on our own host by default.
+inline Model Select(unsigned preset, bool hostFp8 = true)
 {
     using namespace DlssNr::Nvfp4;
     if (IsInt8(preset)) return { Backend::Host, Int8Set(preset) };

@@ -101,13 +101,15 @@ class DlssNr_Vk : public Shader_Vk
                          VkImageView second, VkImageView third, VkImageView target, VkImageView keep,
                          VkImageLayout sourceLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                          VkImageLayout secondLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                         VkImageLayout thirdLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                         VkImageLayout thirdLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                         bool barrierAfter = true);
 
     // One dispatch of the composition shader.
     //
     // Any of the four read views may be VK_NULL_HANDLE, in which case the dummy is bound; the two
-    // written views may not, because a mode that writes nothing has no reason to run. This records
-    // the dispatch and the barrier that follows it, not the transitions that got them there.
+    // written views may not both be null, because a mode that writes nothing has no reason to run.
+    // This records the dispatch and (when barrierAfter is set) the barrier that follows it, not
+    // the transitions that got them there.
     //
     // The source and motion slots are the two that ever carry an image this pass does not own -- the
     // frame the upscaler wrote, and the game's exposure -- and a descriptor has to name the layout
@@ -124,5 +126,6 @@ class DlssNr_Vk : public Shader_Vk
                   // Initialize to UINT32_MAX; identical bindings/constants within one model chain only.
                   uint32_t* immutableSlot = nullptr,
                   // The guide resample (mode 10) reads the game's motion vectors through the model slot.
-                  VkImageLayout InModelLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                  VkImageLayout InModelLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                  VkImageLayout InOriginalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, bool barrierAfter = true);
 };

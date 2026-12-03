@@ -128,12 +128,17 @@ ID3D12Resource* Processor::RunChain(ID3D12Resource* input, const Settings& s, bo
     const float white = s.referenceWhiteNits > 0 ? s.referenceWhiteNits / 80.0f :
         desktopWhitePoint > 0 ? desktopWhitePoint : hdr ? 203.0f / 80.0f : 1;
     resetHistory |= lastTone != s.tone || lastHdr != hdr || lastSdr != sdr || lastWhitePoint != white;
-    DlssNrConstants encode{}; encode.Mode = sdr ? 21 : DlssNrMode_Encode;
+    DlssNrConstants encode{}; encode.Mode = sdr ? 11 : DlssNrMode_Encode;
     encode.Width = width; encode.Height = height; encode.WhitePoint = white; encode.ReversibleMode = s.HdrMode();
+    encode.Passthrough = sdr ? 0u : 2u; // skipKeep: RunLegacy reads input (HDR) or chainInput (SDR) directly.
     Barrier(gpu.commands.Get(), input, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    Dispatch(98, encode, input, nullptr, nullptr, chainInput.Get(), original.Get());
-    Barrier(gpu.commands.Get(), input, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
-    Barrier(gpu.commands.Get(), chainInput.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+    Dispatch(98, encode, input, nullptr, nullptr, chainInput.Get(), nullptr);
+    {
+        BarrierBatch postEnc;
+        postEnc.Transition(input, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        postEnc.Transition(chainInput.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        postEnc.Flush(gpu.commands.Get());
+    }
     ID3D12Resource* current = chainInput.Get();
     ID3D12Resource* stageMotion = nullptr;
     bool reset = resetHistory;

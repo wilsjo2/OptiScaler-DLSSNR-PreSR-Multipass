@@ -21,6 +21,7 @@ private:
     ComPtr<ID3D12PipelineState> colour, guides, preview;
     ComPtr<ID3D12DescriptorHeap> heap;
     ComPtr<ID3D12Resource> constants;
+    BYTE* mappedConstants = nullptr;
     UINT stride = 0;
     void Record(unsigned slot, const DlssNr::Spatial::Constants& values, ID3D12PipelineState* pipeline,
                 ID3D12Resource* source0, ID3D12Resource* source1, ID3D12Resource* source2,

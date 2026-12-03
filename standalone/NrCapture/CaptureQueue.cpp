@@ -39,11 +39,22 @@ void CaptureQueue::Publish(const CaptureFrame& frame) {
     int index = -1;
     {
         std::lock_guard lock(mutex);
+        const auto isPinned = [&](int i) {
+            if (i == reading) return true;
+            for (int p : pinned) if (p == i) return true;
+            return false;
+        };
         for (int i = 0; i < int(slots.size()); ++i)
-            if (i != reading && (index < 0 || slots[i].sequence < slots[index].sequence)) index = i;
+            if (!isPinned(i) && (index < 0 || slots[i].sequence < slots[index].sequence)) index = i;
         slots[index].writing = true; slots[index].sequence = 0;
     }
     auto& slot = slots[index];
+    // Only wait on CPU if this victim slot's previous GPU copy has not yet completed.
+    if (slot.copySerial && copied12->GetCompletedValue() < slot.copySerial) {
+        Check(copied12->SetEventOnCompletion(slot.copySerial, copiedEvent.value), "Capture victim copy completion");
+        if (WaitForSingleObject(copiedEvent.value, 5000) != WAIT_OBJECT_0)
+            throw std::runtime_error("Capture GPU copy timed out.");
+    }
     UINT w = frame.crop.right - frame.crop.left, h = frame.crop.bottom - frame.crop.top;
     if (frame.rotation == DXGI_MODE_ROTATION_ROTATE90 || frame.rotation == DXGI_MODE_ROTATION_ROTATE270) std::swap(w, h);
     Allocate(slot, w, h);
@@ -55,47 +66,60 @@ void CaptureQueue::Publish(const CaptureFrame& frame) {
     } else {
         if (!fp16 && sourceDesc.Format != DXGI_FORMAT_B8G8R8A8_UNORM && sourceDesc.Format != DXGI_FORMAT_R8G8B8A8_UNORM)
             throw std::runtime_error("Unsupported DXGI capture colour format; use Windows Graphics Capture.");
-        // Duplication surfaces need not be shader-readable. Copy to an SRV when required.
-        D3D11_TEXTURE2D_DESC current{}; if (readable) readable->GetDesc(&current);
-        if (!readable || current.Width != sourceDesc.Width || current.Height != sourceDesc.Height || current.Format != sourceDesc.Format) {
-            readableView.Reset(); readable.Reset();
-            sourceDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE; sourceDesc.MiscFlags = 0;
-            sourceDesc.Usage = D3D11_USAGE_DEFAULT; sourceDesc.CPUAccessFlags = 0;
-            Check(device->CreateTexture2D(&sourceDesc, nullptr, &readable), "Readable duplication surface");
-            Check(device->CreateShaderResourceView(readable.Get(), nullptr, &readableView), "Capture input SRV");
+        ComPtr<ID3D11ShaderResourceView> directView;
+        ID3D11ShaderResourceView* srv = nullptr;
+        if (sourceDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) {
+            Check(device->CreateShaderResourceView(frame.texture.Get(), nullptr, &directView), "Capture direct SRV");
+            srv = directView.Get();
+        } else {
+            // Duplication surfaces need not be shader-readable. Copy to an SRV when required.
+            D3D11_TEXTURE2D_DESC current{}; if (readable) readable->GetDesc(&current);
+            if (!readable || current.Width != sourceDesc.Width || current.Height != sourceDesc.Height || current.Format != sourceDesc.Format) {
+                readableView.Reset(); readable.Reset();
+                sourceDesc.BindFlags = D3D11_BIND_SHADER_RESOURCE; sourceDesc.MiscFlags = 0;
+                sourceDesc.Usage = D3D11_USAGE_DEFAULT; sourceDesc.CPUAccessFlags = 0;
+                Check(device->CreateTexture2D(&sourceDesc, nullptr, &readable), "Readable duplication surface");
+                Check(device->CreateShaderResourceView(readable.Get(), nullptr, &readableView), "Capture input SRV");
+            }
+            context->CopyResource(readable.Get(), frame.texture.Get());
+            srv = readableView.Get();
         }
-        context->CopyResource(readable.Get(), frame.texture.Get());
         const UINT params[]{w, h, frame.crop.left, frame.crop.top, UINT(frame.rotation), UINT(!fp16), 0, 0};
         context->UpdateSubresource(constants.Get(), 0, nullptr, params, 0, 0);
         context->CSSetShader(convert.Get(), nullptr, 0); context->CSSetConstantBuffers(0, 1, constants.GetAddressOf());
-        context->CSSetShaderResources(0, 1, readableView.GetAddressOf()); context->CSSetUnorderedAccessViews(0, 1, slot.uav.GetAddressOf(), nullptr);
+        context->CSSetShaderResources(0, 1, &srv); context->CSSetUnorderedAccessViews(0, 1, slot.uav.GetAddressOf(), nullptr);
         context->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
         ID3D11ShaderResourceView* noSrv = nullptr; ID3D11UnorderedAccessView* noUav = nullptr;
         context->CSSetShaderResources(0, 1, &noSrv); context->CSSetUnorderedAccessViews(0, 1, &noUav, nullptr);
     }
     Check(context->Signal(copied11.Get(), copySerial), "Signal capture copy"); context->Flush();
-    Check(copied12->SetEventOnCompletion(copySerial, copiedEvent.value), "Capture copy completion");
-    if (WaitForSingleObject(copiedEvent.value, 5000) != WAIT_OBJECT_0)
-        throw std::runtime_error("Capture GPU copy timed out.");
     Check(device->GetDeviceRemovedReason(), "Capture device removed");
     {
         std::lock_guard lock(mutex);
+        slot.copySerial = copySerial;
         slot.timestamp = frame.timestamp; slot.sequence = ++sequence; slot.writing = false;
     }
     copyMs = ClockMs() - start;
 }
 bool CaptureQueue::Next() { return Next(0, 0); }
 bool CaptureQueue::Next(UINT w, UINT h) {
-    if (!gpu.Complete()) throw std::runtime_error("Cannot replace capture input while processing uses it.");
-    std::lock_guard lock(mutex);
-    int newest = -1;
-    for (int i = 0; i < int(slots.size()); ++i)
-        if (!slots[i].writing && slots[i].sequence > consumed &&
-            (newest < 0 || slots[i].sequence > slots[newest].sequence)) newest = i;
-    if (newest < 0) return false;
-    if (w && (slots[newest].width != w || slots[newest].height != h)) return false;
-    reading = newest; consumed = slots[newest].sequence;
-    width = slots[newest].width; height = slots[newest].height; timestamp = slots[newest].timestamp;
+    if (!gpu.CanBegin()) throw std::runtime_error("Cannot replace capture input while processing uses it.");
+    uint64_t waitSerial = 0;
+    {
+        std::lock_guard lock(mutex);
+        int newest = -1;
+        for (int i = 0; i < int(slots.size()); ++i)
+            if (!slots[i].writing && slots[i].sequence > consumed &&
+                (newest < 0 || slots[i].sequence > slots[newest].sequence)) newest = i;
+        if (newest < 0) return false;
+        if (w && (slots[newest].width != w || slots[newest].height != h)) return false;
+        pinned[gpu.NextSlotIndex()] = newest;
+        reading = newest; consumed = slots[newest].sequence;
+        width = slots[newest].width; height = slots[newest].height; timestamp = slots[newest].timestamp;
+        waitSerial = slots[newest].copySerial;
+    }
+    if (waitSerial && copied12->GetCompletedValue() < waitSerial)
+        Check(gpu.queue->Wait(copied12.Get(), waitSerial), "GPU wait on capture copy");
     return true;
 }
 ID3D12Resource* CaptureQueue::Input() const { return reading >= 0 ? slots[reading].resource.Get() : nullptr; }

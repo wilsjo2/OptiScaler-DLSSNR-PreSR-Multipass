@@ -41,6 +41,20 @@ void ModelVk::Impl::ReleaseIndependent()
 bool ModelVk::Impl::PrepareIndependent(uint32_t width, uint32_t height, unsigned int passes,
                                         const DlssNrFrameInfo_Vk& frame, const Config& cfg)
 {
+    const auto builtSettings = [&](unsigned int pass)
+    {
+        auto s = Profiles::PassSettings(cfg, pass);
+        if (Nvfp4::UsesNativeHost(Profiles::RequestedPreset(cfg, pass)))
+        {
+            s.style = 0;
+            s.intensity = 1.0f;
+            s.localStructure = 1.0f;
+            s.localTone = 0.0f;
+            s.skinStructure = -1.0f;
+            s.autoMask = true;
+        }
+        return s;
+    };
     bool changed = independentPasses.size() != passes || independentWidth != width || independentHeight != height ||
                    independentBeforeSr != frame.BeforeUpscale || independentRayReconstruction != frame.RayReconstruction;
     for (unsigned int i = 0; i < passes; ++i)
@@ -63,7 +77,7 @@ bool ModelVk::Impl::PrepareIndependent(uint32_t width, uint32_t height, unsigned
             return false;
         }
         if (!changed && (!independentPasses[i].model || independentPasses[i].resolution != resolution ||
-                         independentPasses[i].settings != Profiles::PassSettings(cfg, i)))
+                         independentPasses[i].settings != builtSettings(i)))
             changed = true;
     }
     if (!changed)
@@ -81,7 +95,6 @@ bool ModelVk::Impl::PrepareIndependent(uint32_t width, uint32_t height, unsigned
     // Native-size encoded colour between stages avoids compounding tone mapping or composition.
     constexpr auto format = VK_FORMAT_R16G16B16A16_SFLOAT;
     if (!state.proxy.Ensure(state.device, state.physicalDevice, width, height, format) ||
-        !state.keep.Ensure(state.device, state.physicalDevice, width, height, format) ||
         !state.passClamp.Ensure(state.device, state.physicalDevice, width, height, format))
     {
         independentStatus.failureReason = "Could not allocate the independent pass composition images.";
@@ -97,7 +110,7 @@ bool ModelVk::Impl::PrepareIndependent(uint32_t width, uint32_t height, unsigned
             pass.shader = std::make_unique<DlssNr_Vk>(std::format("DLSS-NR VK pass {}", i + 1), state.device,
                                                     state.physicalDevice);
             pass.model = std::make_unique<Impl>(*pass.shader);
-            pass.settings = Profiles::PassSettings(cfg, i);
+            pass.settings = builtSettings(i);
             pass.resolution = Profiles::PassResolutionSettings(cfg, i);
         }
         if ((!reapply && !pass.shader->IsInit()) ||
@@ -115,13 +128,14 @@ bool ModelVk::Impl::PrepareIndependent(uint32_t width, uint32_t height, unsigned
     return true;
 }
 
-bool ModelVk::Impl::EvaluateIndependent(VkCommandBuffer cmdBuffer, const VkImageInfo& depth,
+bool ModelVk::Impl::EvaluateIndependent(VkCommandBuffer cmdBuffer, const VkImageInfo& colourInfo,
+                                         VkImageLayout inputLayout, const VkImageInfo& depth,
                                          const VkImageInfo& motion, const VkImageInfo& target,
                                          const DlssNrFrameInfo_Vk& frame, const Config& cfg,
-                                         const DlssNrConstants& encode, VkImageView exposure)
+                                         const DlssNrConstants& encode, VkImageView exposure,
+                                         VkImageLayout exposureLayout)
 {
     Transition(cmdBuffer, state.proxy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    Transition(cmdBuffer, state.keep, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
     ImageVk* input = &state.proxy;
     bool ready = true;
     double gpuTime = 0;
@@ -157,9 +171,9 @@ bool ModelVk::Impl::EvaluateIndependent(VkCommandBuffer cmdBuffer, const VkImage
             i += run - 1;
             if (!ready)
                 continue;
-            Transition(cmdBuffer, *shown, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            Transition(cmdBuffer, *input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            Transition(cmdBuffer, target, VK_IMAGE_LAYOUT_GENERAL);
+            TransitionBatch(cmdBuffer, { { shown, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                         { input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                         { &target, VK_IMAGE_LAYOUT_GENERAL } });
             DlssNrConstants reapply {};
             reapply.Mode = DlssNrMode_Reapply;
             reapply.WhitePoint = float(run) * Profiles::ReapplyGain(cfg);
@@ -167,26 +181,32 @@ bool ModelVk::Impl::EvaluateIndependent(VkCommandBuffer cmdBuffer, const VkImage
             reapply.Height = encode.Height;
             if (!state.pass->Dispatch(cmdBuffer, reapply, encode.Width, encode.Height, shown->info.ImageView,
                                       input->info.ImageView, VK_NULL_HANDLE, VK_NULL_HANDLE, target.info.ImageView,
-                                      VK_NULL_HANDLE))
+                                      VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false, nullptr,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false))
             {
                 independentStatus.failureReason = std::format("Pass {}: re-apply failed", i + 2 - run);
                 ready = false;
                 continue;
             }
             input = &target;
-            Transition(cmdBuffer, *input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             if (i + 1 < independentPasses.size())
             {
                 // The last network stage's encode proxy is no longer needed, and is not what that stage was shown.
                 auto& clamped = independentPasses[lastNetwork].model->state.proxy;
-                Transition(cmdBuffer, clamped, VK_IMAGE_LAYOUT_GENERAL);
+                TransitionBatch(cmdBuffer, { { input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                             { &clamped, VK_IMAGE_LAYOUT_GENERAL } });
                 DlssNrConstants clamp {};
                 clamp.Mode = DlssNrMode_ClampProxy;
                 clamp.Width = encode.Width;
                 clamp.Height = encode.Height;
                 if (!state.pass->Dispatch(cmdBuffer, clamp, encode.Width, encode.Height, input->info.ImageView,
                                           VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, clamped.info.ImageView,
-                                          VK_NULL_HANDLE))
+                                          VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false, nullptr,
+                                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                          VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false))
                 {
                     independentStatus.failureReason = std::format("Pass {}: proxy clamp failed", i + 1);
                     ready = false;
@@ -197,6 +217,8 @@ bool ModelVk::Impl::EvaluateIndependent(VkCommandBuffer cmdBuffer, const VkImage
                     Transition(cmdBuffer, *input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 }
             }
+            else
+                Transition(cmdBuffer, *input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             continue;
         }
         auto& pass = independentPasses[i];
@@ -243,20 +265,23 @@ bool ModelVk::Impl::EvaluateIndependent(VkCommandBuffer cmdBuffer, const VkImage
         else if (ready)
         {
             input = &pass.output;
-            Transition(cmdBuffer, *input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
             if (i + 1 < independentPasses.size() && !Profiles::PassReapplies(cfg, i + 1))
             {
                 // Match ordinary layered NR: only intermediate answers are clamped.
                 // This stage's encode proxy is no longer needed and has native dimensions.
                 auto& clamped = pass.model->state.proxy;
-                Transition(cmdBuffer, clamped, VK_IMAGE_LAYOUT_GENERAL);
+                TransitionBatch(cmdBuffer, { { input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                             { &clamped, VK_IMAGE_LAYOUT_GENERAL } });
                 DlssNrConstants clamp {};
                 clamp.Mode = DlssNrMode_ClampProxy;
                 clamp.Width = encode.Width;
                 clamp.Height = encode.Height;
                 if (!pass.shader->Dispatch(cmdBuffer, clamp, encode.Width, encode.Height, input->info.ImageView,
-                                             VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
-                                             clamped.info.ImageView, VK_NULL_HANDLE))
+                                           VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, clamped.info.ImageView,
+                                           VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false, nullptr,
+                                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false))
                 {
                     independentStatus.failureReason = std::format("Pass {}: proxy clamp failed", i + 1);
                     ready = false;
@@ -267,6 +292,8 @@ bool ModelVk::Impl::EvaluateIndependent(VkCommandBuffer cmdBuffer, const VkImage
                     Transition(cmdBuffer, *input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 }
             }
+            else
+                Transition(cmdBuffer, *input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
         }
         haveTiming = haveTiming && pass.model->state.lastGpuTime.has_value();
         gpuTime += pass.model->state.lastGpuTime.value_or(0);
@@ -295,7 +322,10 @@ bool ModelVk::Impl::EvaluateIndependent(VkCommandBuffer cmdBuffer, const VkImage
         Transition(cmdBuffer, state.passClamp, VK_IMAGE_LAYOUT_GENERAL);
         if (!state.pass->Dispatch(cmdBuffer, halo, encode.Width, encode.Height, state.proxy.info.ImageView,
                                   input->info.ImageView, VK_NULL_HANDLE, VK_NULL_HANDLE,
-                                  state.passClamp.info.ImageView, VK_NULL_HANDLE))
+                                  state.passClamp.info.ImageView, VK_NULL_HANDLE,
+                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                  false, nullptr, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false))
         {
             independentStatus.failureReason = "The independent pass halo dispatch failed.";
             return false;
@@ -313,8 +343,9 @@ bool ModelVk::Impl::EvaluateIndependent(VkCommandBuffer cmdBuffer, const VkImage
         resolve.DebugView = 1;
     }
     if (!state.pass->Dispatch(cmdBuffer, resolve, encode.Width, encode.Height, resolveProxy->info.ImageView,
-                              input->info.ImageView, state.keep.info.ImageView, exposure, target.ImageView,
-                              VK_NULL_HANDLE))
+                              input->info.ImageView, colourInfo.ImageView, exposure, target.ImageView, VK_NULL_HANDLE,
+                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, exposureLayout, false, nullptr,
+                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, inputLayout, !frame.FinishedPicture))
     {
         independentStatus.failureReason = "The independent pass composition dispatch failed.";
         return false;
@@ -434,8 +465,10 @@ bool ModelVk::Impl::Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colou
     auto* depth = &depthResource;
     auto* motion = &motionResource;
 
+    const bool needsRuntime = Profiles::NeedsRuntime(cfg, passes);
+
     if (colour->Resource.ImageViewInfo.ImageView == VK_NULL_HANDLE ||
-        depth->Resource.ImageViewInfo.ImageView == VK_NULL_HANDLE ||
+        (needsRuntime && depth->Resource.ImageViewInfo.ImageView == VK_NULL_HANDLE) ||
         motion->Resource.ImageViewInfo.ImageView == VK_NULL_HANDLE)
         return false;
 
@@ -459,7 +492,11 @@ bool ModelVk::Impl::Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colou
     const auto motionX = frame.MotionSubrectBaseX, motionY = frame.MotionSubrectBaseY;
     const auto outputWidth = frame.OutputWidth ? frame.OutputWidth : target.Width;
     const auto outputHeight = frame.OutputHeight ? frame.OutputHeight : target.Height;
-    auto guides = ResolveGuideRegions({ depth->Resource.ImageViewInfo.Width, depth->Resource.ImageViewInfo.Height },
+    const GuideExtent depthExtent =
+        depth->Resource.ImageViewInfo.ImageView != VK_NULL_HANDLE
+            ? GuideExtent { depth->Resource.ImageViewInfo.Width, depth->Resource.ImageViewInfo.Height }
+            : GuideExtent { motion->Resource.ImageViewInfo.Width, motion->Resource.ImageViewInfo.Height };
+    auto guides = ResolveGuideRegions(depthExtent,
                                       { motion->Resource.ImageViewInfo.Width, motion->Resource.ImageViewInfo.Height },
                                       { renderWidth, renderHeight }, { outputWidth, outputHeight },
                                       frame.MotionVectorsLowResolution, depthX, depthY, motionX, motionY);
@@ -481,6 +518,7 @@ bool ModelVk::Impl::Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colou
          motionInfo.Width != state.spatialMotionWidth || motionInfo.Height != state.spatialMotionHeight))
     {
         state.spatialDisabled = false;
+        state.spatialStatusValid = false;
         state.spatialStatus.clear();
     }
     state.spatialAttemptLayout = spatial;
@@ -491,14 +529,18 @@ bool ModelVk::Impl::Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colou
     state.spatialDepthHeight = depthInfo.Height;
     state.spatialMotionWidth = motionInfo.Width;
     state.spatialMotionHeight = motionInfo.Height;
-    if (spatial.active && !state.pass->SpatialReady())
+    if (spatial.active && (!state.pass->SpatialReady() || depthInfo.ImageView == VK_NULL_HANDLE))
     {
         state.spatialDisabled = true;
-        state.spatialStatus = "Spatial compression unavailable: Vulkan shader pipeline failed";
+        state.spatialStatus = depthInfo.ImageView == VK_NULL_HANDLE
+                                  ? "Spatial compression unavailable: depth guide not captured"
+                                  : "Spatial compression unavailable: Vulkan shader pipeline failed";
     }
     if (state.spatialDisabled)
         spatial.active = false;
-    if (!state.spatialDisabled)
+    if (!state.spatialDisabled &&
+        (!state.spatialStatusValid || state.spatialStatusDisabled != state.spatialDisabled ||
+         state.spatialStatusLayout != spatial))
     {
         if (spatial.active)
             state.spatialStatus = std::format("Spatial compression {}x{} → {}x{} ({:.1f}% pixels)", spatial.ordinaryW,
@@ -509,6 +551,9 @@ bool ModelVk::Impl::Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colou
             state.spatialStatus = spatial.reason;
         else
             state.spatialStatus.clear();
+        state.spatialStatusLayout = spatial;
+        state.spatialStatusDisabled = state.spatialDisabled;
+        state.spatialStatusValid = true;
     }
     const uint32_t workWidth = spatial.active ? spatial.modelW : spatial.ordinaryW;
     const uint32_t workHeight = spatial.active ? spatial.modelH : spatial.ordinaryH;
@@ -596,6 +641,8 @@ bool ModelVk::Impl::Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colou
         whitePoint = frame.WhitePointOverride;
 
     auto encode = DlssNr_Common::MakeConstants(DlssNrMode_Encode, width, height, whitePoint, linearHdr, cfg);
+    // Vulkan always has colour.Image != output.Image; skip writing gKeep and read immutable colour in Resolve.
+    encode.Passthrough |= 2u;
     encode.GuideWidth = guideWidth;
     encode.GuideHeight = guideHeight;
 
@@ -609,69 +656,75 @@ bool ModelVk::Impl::Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colou
         vkCmdWriteTimestamp(cmdBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, state.queryPool, timingSlot * 2);
     }
 
-    // The game's colour is read here and written at the end. Its layout on arrival is GENERAL, which
-    // is what NGX requires of a resource it is handed, so it is left alone.
+    // The game's colour is immutable across the pass (output is a distinct image), so it is read directly.
     Transition(cmdBuffer, state.proxy, VK_IMAGE_LAYOUT_GENERAL);
-    Transition(cmdBuffer, state.keep, VK_IMAGE_LAYOUT_GENERAL);
 
     VkImageView exposureView = VK_NULL_HANDLE;
+    VkImageLayout exposureLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     const auto exposureSource = cfg.DlssNrWhitePointSource.value_or_default();
     const bool gameExposure = frame.Exposure.ImageView && frame.Exposure.Width == 1 && frame.Exposure.Height == 1;
-    if (linearHdr && frame.WhitePointOverride <= 0 && (exposureSource == 3 || (exposureSource == 1 && gameExposure)))
+    if (linearHdr && frame.WhitePointOverride <= 0)
     {
-        const auto format = VK_FORMAT_R32G32B32A32_SFLOAT;
-        if (state.exposure.Ensure(device, physicalDevice, 1, 1, format) &&
-            (exposureSource != 3 || state.exposureMeter.Ensure(device, physicalDevice, 64, 64, format)))
+        if (exposureSource == 1 && gameExposure)
         {
-            DlssNrConstants meter {};
-            ExposureConstants(meter, cfg, exposureSource, frame.PreExposure);
-            meter.ExposureSourceWidth = width;
-            meter.ExposureSourceHeight = height;
-            Transition(cmdBuffer, state.exposure, VK_IMAGE_LAYOUT_GENERAL);
-            bool ready;
-            if (exposureSource == 3)
+            // Bind the game's 1x1 exposure view directly instead of copying it into a private image.
+            ExposureConstants(encode, cfg, exposureSource, frame.PreExposure);
+            exposureView = frame.Exposure.ImageView;
+            exposureLayout = VK_IMAGE_LAYOUT_GENERAL;
+        }
+        else if (exposureSource == 3)
+        {
+            const auto format = VK_FORMAT_R32G32B32A32_SFLOAT;
+            if (state.exposure.Ensure(device, physicalDevice, 1, 1, format) &&
+                state.exposureMeter.Ensure(device, physicalDevice, 64, 64, format))
             {
-                Transition(cmdBuffer, state.exposureMeter, VK_IMAGE_LAYOUT_GENERAL);
+                DlssNrConstants meter {};
+                ExposureConstants(meter, cfg, exposureSource, frame.PreExposure);
+                meter.ExposureSourceWidth = width;
+                meter.ExposureSourceHeight = height;
+                TransitionBatch(cmdBuffer, { { &state.exposure, VK_IMAGE_LAYOUT_GENERAL },
+                                             { &state.exposureMeter, VK_IMAGE_LAYOUT_GENERAL } });
                 meter.Mode = DlssNrMode_Meter;
                 meter.Width = meter.Height = 64;
-                ready = state.pass->Dispatch(cmdBuffer, meter, 64, 64, colour->Resource.ImageViewInfo.ImageView,
-                                             VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
-                                             state.exposureMeter.info.ImageView, VK_NULL_HANDLE, inputLayout);
+                bool ready = state.pass->Dispatch(cmdBuffer, meter, 64, 64, colour->Resource.ImageViewInfo.ImageView,
+                                                  VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                                                  state.exposureMeter.info.ImageView, VK_NULL_HANDLE, inputLayout,
+                                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false, nullptr,
+                                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
                 Transition(cmdBuffer, state.exposureMeter, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
                 meter.Mode = DlssNrMode_AutoExposure;
                 meter.Width = meter.Height = 1;
                 ready = ready && state.pass->Dispatch(cmdBuffer, meter, 1, 1, state.exposureMeter.info.ImageView,
                                                       VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE,
-                                                      state.exposure.info.ImageView, VK_NULL_HANDLE);
-            }
-            else
-            {
-                meter.Mode = DlssNrMode_Downsample;
-                meter.Width = meter.Height = 1;
-                ready = state.pass->Dispatch(cmdBuffer, meter, 1, 1, frame.Exposure.ImageView, VK_NULL_HANDLE,
-                                             VK_NULL_HANDLE, VK_NULL_HANDLE, state.exposure.info.ImageView,
-                                             VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL);
-            }
-            Transition(cmdBuffer, state.exposure, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            if (ready)
-            {
-                ExposureConstants(encode, cfg, exposureSource, frame.PreExposure);
-                exposureView = state.exposure.info.ImageView;
+                                                      state.exposure.info.ImageView, VK_NULL_HANDLE,
+                                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false, nullptr,
+                                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false);
+                Transition(cmdBuffer, state.exposure, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                if (ready)
+                {
+                    ExposureConstants(encode, cfg, exposureSource, frame.PreExposure);
+                    exposureView = state.exposure.info.ImageView;
+                }
             }
         }
     }
 
-    // Read the caller's actual input layout; the resolve restores it after writing.
+    // Read the caller's actual input layout; every consumer transitions state.proxy before reading it.
     if (!state.pass->Dispatch(cmdBuffer, encode, width, height, colour->Resource.ImageViewInfo.ImageView,
-                              VK_NULL_HANDLE, VK_NULL_HANDLE, exposureView, state.proxy.info.ImageView,
-                              state.keep.info.ImageView, inputLayout))
+                              VK_NULL_HANDLE, VK_NULL_HANDLE, exposureView, state.proxy.info.ImageView, VK_NULL_HANDLE,
+                              inputLayout, exposureLayout, false, nullptr, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false))
     {
         Fail("the encode dispatch failed");
         return false;
     }
 
     if (independent)
-        return EvaluateIndependent(cmdBuffer, depthInfo, motionInfo, target, frame, cfg, encode, exposureView);
+        return EvaluateIndependent(cmdBuffer, colourInfo, inputLayout, depthInfo, motionInfo, target, frame, cfg,
+                                   encode, exposureView, exposureLayout);
 
     // The model's input: the full proxy, or a downsampled copy of it when the working scale is below
     // the frame. Mirrors the D3D12 path -- the encode always writes a full proxy, and a separate
@@ -680,19 +733,22 @@ bool ModelVk::Impl::Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colou
 
     if (spatial.active)
     {
-        Transition(cmdBuffer, state.proxy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        Transition(cmdBuffer, state.spatialProxy, VK_IMAGE_LAYOUT_GENERAL);
+        TransitionBatch(cmdBuffer, { { &state.proxy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                     { &state.spatialProxy, VK_IMAGE_LAYOUT_GENERAL } });
         auto constants = Spatial::MakeConstants(spatial, 100, guides, frame.MvScaleX, frame.MvScaleY, width, height);
         if (!state.pass->DispatchSpatial(cmdBuffer, constants, state.proxy.info.ImageView, VK_NULL_HANDLE,
-                                         VK_NULL_HANDLE, state.spatialProxy.info.ImageView, VK_NULL_HANDLE))
+                                         VK_NULL_HANDLE, state.spatialProxy.info.ImageView, VK_NULL_HANDLE,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false))
         {
             state.spatialDisabled = true;
             state.spatialStatus = "Spatial compression unavailable: colour packing failed";
             return false;
         }
 
-        Transition(cmdBuffer, state.spatialDepth, VK_IMAGE_LAYOUT_GENERAL);
-        Transition(cmdBuffer, state.spatialMotion, VK_IMAGE_LAYOUT_GENERAL);
+        TransitionBatch(cmdBuffer, { { &state.spatialDepth, VK_IMAGE_LAYOUT_GENERAL },
+                                     { &state.spatialMotion, VK_IMAGE_LAYOUT_GENERAL } });
         constants = Spatial::MakeConstants(spatial, 101, guides, frame.MvScaleX, frame.MvScaleY, width, height);
         if (!state.pass->DispatchSpatial(
                 cmdBuffer, constants, VK_NULL_HANDLE, depthInfo.ImageView, motionInfo.ImageView,
@@ -741,8 +797,8 @@ bool ModelVk::Impl::Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colou
                 state.superDown =
                     std::make_unique<OS_Vk>("DLSS-NR VK supersample down", device, physicalDevice, false, wantScaler);
 
-            Transition(cmdBuffer, state.proxy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            Transition(cmdBuffer, state.proxySmall, VK_IMAGE_LAYOUT_GENERAL);
+            TransitionBatch(cmdBuffer, { { &state.proxy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                         { &state.proxySmall, VK_IMAGE_LAYOUT_GENERAL } });
 
             VkImageInfo upin = state.proxy.info;
             VkImageInfo upout = state.proxySmall.info;
@@ -767,12 +823,15 @@ bool ModelVk::Impl::Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colou
             down.Width = workWidth;
             down.Height = workHeight;
 
-            Transition(cmdBuffer, state.proxy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            Transition(cmdBuffer, state.proxySmall, VK_IMAGE_LAYOUT_GENERAL);
+            TransitionBatch(cmdBuffer, { { &state.proxy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                         { &state.proxySmall, VK_IMAGE_LAYOUT_GENERAL } });
 
             if (!state.pass->Dispatch(cmdBuffer, down, workWidth, workHeight, state.proxy.info.ImageView,
                                       VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE, state.proxySmall.info.ImageView,
-                                      VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
+                                      VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false, nullptr,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false))
             {
                 Fail("the downsample dispatch failed");
                 return false;
@@ -795,7 +854,7 @@ bool ModelVk::Impl::Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colou
                                                              [](const auto& model) { return bool(model.host); });
     if (hostNeedsCrop || (reduced && workWidth < width && cfg.DlssNrMatchGuides.value_or_default()))
     {
-        if (!state.depthSmall.Ensure(device, physicalDevice, workWidth, workHeight, VK_FORMAT_R32_SFLOAT) ||
+        if ((needsRuntime && !state.depthSmall.Ensure(device, physicalDevice, workWidth, workHeight, VK_FORMAT_R32_SFLOAT)) ||
             !state.motionSmall.Ensure(device, physicalDevice, workWidth, workHeight, VK_FORMAT_R32G32B32A32_SFLOAT))
         {
             Fail("could not allocate Vulkan model guide images");
@@ -814,18 +873,23 @@ bool ModelVk::Impl::Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colou
         resize.CompareSwap = guides.motion.x;
         resize.Transfer = guides.motion.y;
         resize.MvScaleX = resize.MvScaleY = 1.0f;
-        Transition(cmdBuffer, state.depthSmall, VK_IMAGE_LAYOUT_GENERAL);
-        Transition(cmdBuffer, state.motionSmall, VK_IMAGE_LAYOUT_GENERAL);
+        if (needsRuntime)
+            TransitionBatch(cmdBuffer, { { &state.depthSmall, VK_IMAGE_LAYOUT_GENERAL },
+                                         { &state.motionSmall, VK_IMAGE_LAYOUT_GENERAL } });
+        else
+            Transition(cmdBuffer, state.motionSmall, VK_IMAGE_LAYOUT_GENERAL);
         // Mode 10 reads depth through the source slot and motion through the model slot; both are
-        // the game's images, so both layouts are stated.
+        // the game's images, so both layouts are stated. When all passes use VulkanHost, skip depthSmall.
         if (state.pass->Dispatch(
-                cmdBuffer, resize, workWidth, workHeight, depthInfo.ImageView, motionInfo.ImageView, VK_NULL_HANDLE,
-                VK_NULL_HANDLE, state.depthSmall.info.ImageView, state.motionSmall.info.ImageView,
+                cmdBuffer, resize, workWidth, workHeight, needsRuntime ? depthInfo.ImageView : VK_NULL_HANDLE,
+                motionInfo.ImageView, VK_NULL_HANDLE, VK_NULL_HANDLE,
+                needsRuntime ? state.depthSmall.info.ImageView : VK_NULL_HANDLE, state.motionSmall.info.ImageView,
                 frame.DepthReadWrite ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false, nullptr,
                 frame.MotionReadWrite ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
         {
-            depthResource = WrapImage(state.depthSmall.info, true);
+            if (needsRuntime)
+                depthResource = WrapImage(state.depthSmall.info, true);
             motionResource = WrapImage(state.motionSmall.info, true);
             guides = { { 0, 0, workWidth, workHeight }, { 0, 0, workWidth, workHeight } };
             matchedGuides = true;
@@ -876,9 +940,9 @@ bool ModelVk::Impl::Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colou
         {
             // input and answer are the last network pass's input and answer; write the other ping-pong image.
             ImageVk* target = answer == &state.output ? &state.scratch : &state.output;
-            Transition(cmdBuffer, *input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            Transition(cmdBuffer, *answer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            Transition(cmdBuffer, *target, VK_IMAGE_LAYOUT_GENERAL);
+            TransitionBatch(cmdBuffer, { { input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                         { answer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                         { target, VK_IMAGE_LAYOUT_GENERAL } });
             DlssNrConstants reapply {};
             reapply.Mode = DlssNrMode_Reapply;
             reapply.WhitePoint = float(run) * Profiles::ReapplyGain(cfg);
@@ -886,7 +950,10 @@ bool ModelVk::Impl::Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colou
             reapply.Height = workHeight;
             if (!state.pass->Dispatch(cmdBuffer, reapply, workWidth, workHeight, input->info.ImageView,
                                       answer->info.ImageView, VK_NULL_HANDLE, VK_NULL_HANDLE, target->info.ImageView,
-                                      VK_NULL_HANDLE))
+                                      VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false, nullptr,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false))
             {
                 LOG_WARN("DLSS-NR Vulkan: the re-apply dispatch failed; using the last model answer");
                 break;
@@ -897,8 +964,8 @@ bool ModelVk::Impl::Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colou
         }
         else
         {
-            Transition(cmdBuffer, *input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            Transition(cmdBuffer, *answer, VK_IMAGE_LAYOUT_GENERAL);
+            TransitionBatch(cmdBuffer, { { input, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                         { answer, VK_IMAGE_LAYOUT_GENERAL } });
             auto inputResource = WrapImage(input->info, true);
             auto answerResource = WrapImage(answer->info, true);
             evaluated = EvaluateModel(cmdBuffer, pass, &inputResource, depth, motion, &answerResource, workWidth,
@@ -910,8 +977,8 @@ bool ModelVk::Impl::Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colou
         // The next network pass reads the clamped answer; a following re-apply reads this pass's input instead.
         if (pass < passes && !Profiles::PassReapplies(cfg, pass))
         {
-            Transition(cmdBuffer, *answer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            Transition(cmdBuffer, state.passClamp, VK_IMAGE_LAYOUT_GENERAL);
+            TransitionBatch(cmdBuffer, { { answer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                         { &state.passClamp, VK_IMAGE_LAYOUT_GENERAL } });
             DlssNrConstants clamp {};
             clamp.Mode = DlssNrMode_ClampProxy;
             clamp.Width = workWidth;
@@ -920,7 +987,9 @@ bool ModelVk::Impl::Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colou
                                       VK_NULL_HANDLE, VK_NULL_HANDLE, state.passClamp.info.ImageView, VK_NULL_HANDLE,
                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                                       VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false,
-                                      &clampSlots[answer == &state.output ? 0 : 1]))
+                                      &clampSlots[answer == &state.output ? 0 : 1],
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                      VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false))
             {
                 clampFailed = true;
                 break; // Resolve the last valid answer and reset skipped histories next frame.
@@ -965,9 +1034,9 @@ bool ModelVk::Impl::Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colou
 
     if (DlssNr_Common::HaloEnabled(cfg) && cfg.DlssNrDebugView.value_or_default() != 2)
     {
-        Transition(cmdBuffer, *modelInput, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        Transition(cmdBuffer, *answer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        Transition(cmdBuffer, state.passClamp, VK_IMAGE_LAYOUT_GENERAL);
+        TransitionBatch(cmdBuffer, { { modelInput, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                     { answer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                     { &state.passClamp, VK_IMAGE_LAYOUT_GENERAL } });
         auto halo = resolve;
         halo.Mode = DlssNrMode_SuppressHalo;
         halo.Width = workWidth;
@@ -975,7 +1044,9 @@ bool ModelVk::Impl::Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colou
         if (!state.pass->Dispatch(cmdBuffer, halo, workWidth, workHeight, modelInput->info.ImageView,
                                   answer->info.ImageView, VK_NULL_HANDLE, VK_NULL_HANDLE,
                                   state.passClamp.info.ImageView, VK_NULL_HANDLE,
-                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
+                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                  false, nullptr, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false))
             return false;
         answer = &state.passClamp;
     }
@@ -986,15 +1057,18 @@ bool ModelVk::Impl::Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colou
 
     if (spatial.active)
     {
-        Transition(cmdBuffer, *modelInput, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        Transition(cmdBuffer, *answer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        Transition(cmdBuffer, state.spatialProxyUnpacked, VK_IMAGE_LAYOUT_GENERAL);
-        Transition(cmdBuffer, state.spatialAnswerUnpacked, VK_IMAGE_LAYOUT_GENERAL);
+        TransitionBatch(cmdBuffer, { { modelInput, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                     { answer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                     { &state.spatialProxyUnpacked, VK_IMAGE_LAYOUT_GENERAL },
+                                     { &state.spatialAnswerUnpacked, VK_IMAGE_LAYOUT_GENERAL } });
         const auto constants =
             Spatial::MakeConstants(spatial, 102, guides, frame.MvScaleX, frame.MvScaleY, width, height);
         if (!state.pass->DispatchSpatial(cmdBuffer, constants, modelInput->info.ImageView, answer->info.ImageView,
                                          VK_NULL_HANDLE, state.spatialProxyUnpacked.info.ImageView,
-                                         state.spatialAnswerUnpacked.info.ImageView))
+                                         state.spatialAnswerUnpacked.info.ImageView,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                                         VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, false))
         {
             state.spatialDisabled = true;
             state.spatialStatus = "Spatial compression unavailable: answer unpacking failed";
@@ -1013,10 +1087,10 @@ bool ModelVk::Impl::Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colou
             state.spatialStatus = "Spatial compression unavailable: downsampling filter failed";
             return false;
         }
-        Transition(cmdBuffer, *resolveProxy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        Transition(cmdBuffer, *resolveAnswer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        Transition(cmdBuffer, state.spatialProxyNative, VK_IMAGE_LAYOUT_GENERAL);
-        Transition(cmdBuffer, state.outputNative, VK_IMAGE_LAYOUT_GENERAL);
+        TransitionBatch(cmdBuffer, { { resolveProxy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                     { resolveAnswer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                     { &state.spatialProxyNative, VK_IMAGE_LAYOUT_GENERAL },
+                                     { &state.outputNative, VK_IMAGE_LAYOUT_GENERAL } });
         if (!state.spatialDownProxy->DispatchResources(cmdBuffer, resolveProxy->info, state.spatialProxyNative.info) ||
             !state.superDown->DispatchResources(cmdBuffer, resolveAnswer->info, state.outputNative.info))
         {
@@ -1029,8 +1103,8 @@ bool ModelVk::Impl::Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colou
     }
     else if (workScale > 1.0f && state.superDown && state.superDown->IsInit() && state.outputNative.Valid())
     {
-        Transition(cmdBuffer, *resolveAnswer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        Transition(cmdBuffer, state.outputNative, VK_IMAGE_LAYOUT_GENERAL);
+        TransitionBatch(cmdBuffer, { { resolveAnswer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                     { &state.outputNative, VK_IMAGE_LAYOUT_GENERAL } });
 
         VkImageInfo dsin = resolveAnswer->info;
         VkImageInfo dsout = state.outputNative.info;
@@ -1052,13 +1126,14 @@ bool ModelVk::Impl::Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colou
     // full-size proxy here, without the public codec's final composition controls.
     if (passConfig && resolve.Transfer == 1 && workScale < 1.0f)
         resolve.Mode = DlssNrMode_RawResidual;
-    Transition(cmdBuffer, *resolveProxy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    Transition(cmdBuffer, *resolveAnswer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-    Transition(cmdBuffer, state.keep, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+    TransitionBatch(cmdBuffer, { { resolveProxy, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+                                 { resolveAnswer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
 
     if (!state.pass->Dispatch(cmdBuffer, resolve, width, height, resolveProxy->info.ImageView,
-                              resolveAnswer->info.ImageView, state.keep.info.ImageView, exposureView, target.ImageView,
-                              VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
+                              resolveAnswer->info.ImageView, colour->Resource.ImageViewInfo.ImageView, exposureView,
+                              target.ImageView, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                              exposureLayout, false, nullptr, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, inputLayout,
+                              !frame.FinishedPicture))
     {
         Fail("the resolve dispatch failed");
         return false;

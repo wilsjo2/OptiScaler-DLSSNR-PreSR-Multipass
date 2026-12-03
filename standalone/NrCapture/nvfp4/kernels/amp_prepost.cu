@@ -397,7 +397,7 @@ NR_INLINE void fb_q_half(FB& b, u32 half, u32 p0, u32 p1)
 // Cubic SiLU on f16 pairs (constants of the PTX: clamp +-4, -0.055908203125, 0.447265625, 0.89453125)
 NR_INLINE u32 silu3(u32 x)
 {
-    const u32 c = h2_max(h2_min(x, 0x44004400u), 0xC400C400u);
+    const u32 c = amp_h2_xamin(x, 0x44004400u);
     const u32 u = h2_fma(0xAB28AB28u, amp_h2_abs(c), 0x37283728u);
     const u32 v = h2_fma(c, u, 0x3B283B28u);
     return h2_mul(x, v);
@@ -473,8 +473,8 @@ NR_INLINE void body(const u8* __restrict__ rec, u32 lane, const u32 (&x)[4][2][4
             for (u32 j = 0; j < 4; ++j) MMA_G(1, y[s][j], ah, bc[j]);
         }
     }
-    // ---- QKV on e4m3(y); K and V of the whole window, then Q
-    // e4m3(y) as A operands: kept (Y_KEEP=1) or made again from y (q8) for each of K, V and Q (Y_KEEP=0)
+    // ---- QKV on e4m3(y); K and V of the whole window, then Q + attention in two 2-tile halves
+        // e4m3(y) as A operands: kept (Y_KEEP=1) or made again from y (q8) for each of K, V and Q (Y_KEEP=0)
 #if Y_KEEP
     FA YQ[4];
 #pragma unroll
@@ -517,39 +517,36 @@ NR_INLINE void body(const u8* __restrict__ rec, u32 lane, const u32 (&x)[4][2][4
             }
         }
     }
-    FA QQ[4];
-    {
-        FB bq[4];
-        fb4(rec, R.qkv, lane, bq);
-        const float hsf = *(const float*)(rec + RO(R.hs));
-        const u32 hs = (u32)f16_of(hsf) * 0x10001u;
-#pragma unroll
-        for (u32 s = 0; s < 4; ++s) {
-            const FA a = Y_OPERAND(s);
-            u32 q[4][2];
-#pragma unroll
-            for (u32 j = 0; j < 4; ++j) { q[j][0] = q[j][1] = 0u; MMA_G(2, q[j], a, bq[j]); }
-#pragma unroll
-            for (u32 r = 0; r < 2; ++r) {
-                const u32 n = sq_norm(q[0][r], q[1][r], q[2][r], q[3][r]);
-#pragma unroll
-                for (u32 j = 0; j < 4; ++j) q[j][r] = h2_mul(h2_mul(q[j][r], n), hs);
-            }
-            QQ[s] = fa_q(q);
-        }
-    }
-    // ---- attention in two halves of two query tiles (the softmax denominators of a half are reduced together)
-    u32 ars[4];
-#pragma unroll
-    for (u32 j = 0; j < 4; ++j) ars[j] = ldw32(rec + RO(R.ars) + 4u * (t + 4u * j));
+    // ---- Q + attention in two halves of two query tiles (the softmax denominators of a half are reduced together)
+    const u32 hs = (u32)f16_of(*(const float*)(rec + RO(R.hs))) * 0x10001u;
 #pragma unroll
     for (u32 half = 0; half < 2; ++half) {
+                FA QQ[2];
+        {
+            FB bq[4];
+            fb4(rec, R.qkv, lane, bq);
+#pragma unroll
+            for (u32 d = 0; d < 2; ++d) {
+                const u32 qt = 2u * half + d;
+                const FA a = Y_OPERAND(qt);
+                u32 q[4][2];
+#pragma unroll
+                for (u32 j = 0; j < 4; ++j) { q[j][0] = q[j][1] = 0u; MMA_G(2, q[j], a, bq[j]); }
+#pragma unroll
+                for (u32 r = 0; r < 2; ++r) {
+                    const u32 n = sq_norm(q[0][r], q[1][r], q[2][r], q[3][r]);
+#pragma unroll
+                    for (u32 j = 0; j < 4; ++j) q[j][r] = h2_mul(h2_mul(q[j][r], n), hs);
+                }
+                QQ[d] = fa_q(q);
+            }
+        }
         u32 E[2][8][2];                                             // [query tile of the half][key group][row]
         u32 part[2][2];                                             // partial denominators [query tile][row]
 #pragma unroll
         for (u32 d = 0; d < 2; ++d) {
             const u32 qt = 2u * half + d;
-            const FA& a = QQ[qt];
+            const FA& a = QQ[d];
 #pragma unroll
             for (u32 kt = 0; kt < 4; ++kt) {
                 const V4 b = ldw(rec + RO(R.bias) + (qt * 4u + kt) * 512u + lane * 16u);
@@ -600,8 +597,13 @@ NR_INLINE void body(const u8* __restrict__ rec, u32 lane, const u32 (&x)[4][2][4
         for (u32 d = 0; d < 2; ++d) {
             const u32 qt = 2u * half + d;
             const u32 g = lane >> 2;
+#if NR_NATIVE_FP8
+            const u32 r0 = __shfl_sync(0xffffffffu, recip, (g + 16u * d) & 31u);
+            const u32 r1 = __shfl_sync(0xffffffffu, recip, (g + 16u * d + 8u) & 31u);
+#else
             const u32 r0 = low_twice(__shfl_sync(0xffffffffu, recip, (g + 16u * d) & 31u));
             const u32 r1 = low_twice(__shfl_sync(0xffffffffu, recip, (g + 16u * d + 8u) & 31u));
+#endif
             u32 P[8][2];
 #pragma unroll
             for (u32 nt = 0; nt < 8; ++nt) { P[nt][0] = h2_mul(E[d][nt][0], r0); P[nt][1] = h2_mul(E[d][nt][1], r1); }
@@ -617,15 +619,25 @@ NR_INLINE void body(const u8* __restrict__ rec, u32 lane, const u32 (&x)[4][2][4
             const FA ac = fa_q(c);
             FB bp[4];
             fb4(rec, R.proj, lane, bp);
+            u32 ars[4];
+#pragma unroll
+            for (u32 j = 0; j < 4; ++j) ars[j] = ldw32(rec + RO(R.ars) + 4u * (t + 4u * j));
 #pragma unroll
             for (u32 j = 0; j < 4; ++j) {
                 u32 acc[2] = {h2_mul(y[qt][j][0], ars[j]), h2_mul(y[qt][j][1], ars[j])};   // attention residual seed
                 MMA_G(16, acc, ac, bp[j]);
-                o[qt][0][j] = acc[0];
-                o[qt][1][j] = acc[1];
+                y[qt][j][0] = acc[0];
+                y[qt][j][1] = acc[1];
             }
         }
     }
+#pragma unroll
+    for (u32 s = 0; s < 4; ++s)
+#pragma unroll
+        for (u32 j = 0; j < 4; ++j) {
+            o[s][0][j] = y[s][j][0];
+            o[s][1][j] = y[s][j][1];
+        }
 }
 
 // ---- the reprojected history (copied from prepost4.cu, bit for bit with NVIDIA's machine code there) --------------
@@ -672,7 +684,7 @@ NR_INLINE u16 centred(float c, u16 scale)                   // f16(f16(f16(c) - 
 }
 #endif
 
-// The narrow Blackwell kernels are built with a 128-register cap.
+// Native FP8 Blackwell kernels run spill-free at 12 warps/SM (<= 168 regs; --maxrregcount=168).
 #if NR_NATIVE_FP8
 #define AMP_EDGE_BOUNDS
 #else
@@ -690,26 +702,15 @@ extern "C" __global__ void AMP_EDGE_BOUNDS amp_post(Params P)
 #if BLOCK != 2
     __shared__ __align__(16) u8 sm_f[64 * 32];                     // the 64 pixels' feature rows (16 x f16 each)
     const u8* const rec = (const u8*)P_U64(232);
-    const int H = P_S32(248), W = P_S32(252), sx = 0, sy = 0;
 #else
     const u8* const rec = (const u8*)P_U64(24);
-    const int H = P_S32(32), W = P_S32(36), sx = P_S32(40), sy = P_S32(44);
 #endif
-    const int x0 = sx + 8 * (int)blockIdx.x, y0 = sy + 8 * (int)blockIdx.y;
-    const int TW = W >> 2, TH = H >> 2, tx0 = x0 >> 2, ty0 = y0 >> 2;
-    bool inside[4];
-    u64 tile_at[4];                                             // byte offset of this lane's 16 bytes of tile s (tile layout)
-#pragma unroll
-    for (u32 s = 0; s < 4; ++s) {
-        const int ty = ty0 + (int)(s >> 1), tx = tx0 + (int)(s & 1u);
-        inside[s] = ty >= 0 && ty < TH && tx >= 0 && tx < TW;
-        tile_at[s] = (u64)(u32)(ty * TW + tx) * 512u + lane * 16u;
-    }
 
     u32 x[4][2][4];                                             // the block's input x: [tile][row g / g+8][frag]
 #if BLOCK != 2
     // ---- features of the window's 64 pixels: row (16 x f16) of token (tile s, m) at sm_f + (16 s + m) * 32 --------
     {
+        const int x0 = 8 * (int)blockIdx.x, y0 = 8 * (int)blockIdx.y;
         const u64 tex = P_U64(0);
         const int frows = P_S32(216), fcols = P_S32(220);
         const float fr = (float)frows, fc = (float)fcols;
@@ -798,36 +799,41 @@ extern "C" __global__ void AMP_EDGE_BOUNDS amp_post(Params P)
     // ---- post-block input: up = the half-size main input replicated 2x (view layout), skip = encoder skip (tile
     //      layout); blend = f16(skip * skip_gain + f16(up * main_gain)) (fma form, LAB-verified in prepost4.cu)
     {
+        const int H = P_S32(32), W = P_S32(36), sx = P_S32(40), sy = P_S32(44);
+        const int x0 = sx + 8 * (int)blockIdx.x, y0 = sy + 8 * (int)blockIdx.y;
+        const int TW = W >> 2, TH = H >> 2, tx0 = x0 >> 2, ty0 = y0 >> 2;
         const u8* const xin = (const u8*)P_U64(0);
         const u8* const skin = (const u8*)P_U64(8);
         const int hH = (H + 1) >> 1, hW = (W + 1) >> 1, vr = (hH + 3) & ~3, vc = (hW + 3) & ~3;
         u32 mg[4], sg[4];
 #pragma unroll
         for (u32 j = 0; j < 4; ++j) { mg[j] = ldw32(rec + RO(R_MGAIN) + 4u * (t + 4u * j)); sg[j] = ldw32(rec + RO(R_SGAIN) + 4u * (t + 4u * j)); }
+        const u32 a_ld = g & 1u, cx_ld = (g >> 1) & 1u, rh_ld = g >> 2;
+        const u32 src0 = lane & ~20u;                                        // same (cx_ld, t), rh_ld=0, a_ld=0
 #pragma unroll
         for (u32 s = 0; s < 4; ++s) {
-            u32 up[2][4], sk[2][4];
-#pragma unroll
-            for (u32 rh = 0; rh < 2; ++rh) {
-                const u32 m = g + 8u * rh;
-                const int py = (ty0 + (int)(s >> 1)) * 4 + (int)(m >> 2), px = (tx0 + (int)(s & 1u)) * 4 + (int)(m & 3u);
-                const int cy = min(py >> 1, hH - 1), cx = min(px >> 1, hW - 1);
-                const bool in = inside[s] && py >= 0 && px >= 0;
-#pragma unroll
-                for (u32 a = 0; a < 2; ++a) {
-                    const u64 at = ((u64)(u32)((int)a * vr + (in ? cy : 0)) * (u32)vc + (u32)(in ? cx : 0)) * 16u + t * 4u;
-                    const u32 word = in ? amp_load_cg32(xin + at) : 0u;
-                    amp_e4m3x4_to_h2x2(word, up[rh][2 * a], up[rh][2 * a + 1]);
-                }
-            }
-            const V4 skw = inside[s] ? amp_load_cg(skin + tile_at[s]) : V4{0u, 0u, 0u, 0u};
-            amp_e4m3x4_to_h2x2(skw.x, sk[0][0], sk[0][1]); amp_e4m3x4_to_h2x2(skw.y, sk[1][0], sk[1][1]);
-            amp_e4m3x4_to_h2x2(skw.z, sk[0][2], sk[0][3]); amp_e4m3x4_to_h2x2(skw.w, sk[1][2], sk[1][3]);
+            const int ty = ty0 + (int)(s >> 1), tx = tx0 + (int)(s & 1u);
+            const bool in_s = ty >= 0 && ty < TH && tx >= 0 && tx < TW;
+            const u64 tile_at_s = (u64)(u32)(ty * TW + tx) * 512u + lane * 16u;
+            const int cy_ld = min(ty * 2 + (int)rh_ld, hH - 1), cx_val = min(tx * 2 + (int)cx_ld, hW - 1);
+            const u64 xat = ((u64)(u32)((int)a_ld * vr + (in_s ? cy_ld : 0)) * (u32)vc + (u32)(in_s ? cx_val : 0)) * 16u + t * 4u;
+            const u32 w_ld = in_s ? amp_load_cg32(xin + xat) : 0u;
+            const V4 skw = in_s ? amp_load_cg(skin + tile_at_s) : V4{0u, 0u, 0u, 0u};
+            const u32 upw[2][2] = {
+                {__shfl_sync(0xffffffffu, w_ld, src0),       __shfl_sync(0xffffffffu, w_ld, src0 | 4u)},
+                {__shfl_sync(0xffffffffu, w_ld, src0 | 16u), __shfl_sync(0xffffffffu, w_ld, src0 | 20u)}
+            };
+            const u32 skr[2][2] = {{skw.x, skw.z}, {skw.y, skw.w}};
 #pragma unroll
             for (u32 rh = 0; rh < 2; ++rh)
 #pragma unroll
-                for (u32 j = 0; j < 4; ++j)
-                    x[s][rh][j] = inside[s] ? h2_fma(sk[rh][j], sg[j], h2_mul(up[rh][j], mg[j])) : 0u;
+                for (u32 a = 0; a < 2; ++a) {
+                    u32 u0, u1, s0, s1;
+                    amp_e4m3x4_to_h2x2(upw[rh][a], u0, u1);
+                    amp_e4m3x4_to_h2x2(skr[rh][a], s0, s1);
+                    x[s][rh][2 * a]     = in_s ? h2_fma(s0, sg[2 * a],     h2_mul(u0, mg[2 * a]))     : 0u;
+                    x[s][rh][2 * a + 1] = in_s ? h2_fma(s1, sg[2 * a + 1], h2_mul(u1, mg[2 * a + 1])) : 0u;
+                }
         }
     }
 #endif
@@ -848,14 +854,20 @@ extern "C" __global__ void AMP_EDGE_BOUNDS amp_post(Params P)
 #if BLOCK != 2
     // ---- pre-block outputs: e4m3(o) in tile layout (+224); 2x2 mean of o in view layout (+256) ------------------
     {
+        const int H = P_S32(248), W = P_S32(252);
+        const int x0 = 8 * (int)blockIdx.x, y0 = 8 * (int)blockIdx.y;
+        const int TW = W >> 2, TH = H >> 2, tx0 = x0 >> 2, ty0 = y0 >> 2;
         u8* const skip_out = (u8*)P_U64(224);
 #pragma unroll
-        for (u32 s = 0; s < 4; ++s)
-            if (inside[s]) {
+        for (u32 s = 0; s < 4; ++s) {
+            const int ty = ty0 + (int)(s >> 1), tx = tx0 + (int)(s & 1u);
+            if (ty >= 0 && ty < TH && tx >= 0 && tx < TW) {
+                const u64 tile_at_s = (u64)(u32)(ty * TW + tx) * 512u + lane * 16u;
                 const V4 packed = {enc(o[s][0][0], o[s][0][1]), enc(o[s][1][0], o[s][1][1]), enc(o[s][0][2], o[s][0][3]), enc(o[s][1][2], o[s][1][3])};
                 asm volatile("st.global.L1::no_allocate.v4.u32 [%0], {%1, %2, %3, %4};"
-                             :: "l"((u64)(skip_out + tile_at[s])), "r"(packed.x), "r"(packed.y), "r"(packed.z), "r"(packed.w) : "memory");
+                             :: "l"((u64)(skip_out + tile_at_s)), "r"(packed.x), "r"(packed.y), "r"(packed.z), "r"(packed.w) : "memory");
             }
+        }
         // column pairs (lane ^ 4), then row pairs (lane ^ 16), f16 additions, times 0.25 (prepost4.cu, bit-exact)
         const u32 ci = (g & 1u) + 2u * (g >> 2);
         const bool b2 = (g & 1u) != 0u, b4 = (g >> 2) != 0u;
@@ -906,6 +918,9 @@ extern "C" __global__ void AMP_EDGE_BOUNDS amp_post(Params P)
 #else
     // ---- post-block outputs: projection 32 -> 4 (outputs 0-3), compose with the frame, temporal blend, surface store
     {
+        const int H = P_S32(32), W = P_S32(36), sx = P_S32(40), sy = P_S32(44);
+        const int x0 = sx + 8 * (int)blockIdx.x, y0 = sy + 8 * (int)blockIdx.y;
+        const int TW = W >> 2, TH = H >> 2, tx0 = x0 >> 2, ty0 = y0 >> 2;
         const u64 surf = P_U64(16), tex = P_U64(56);
         const int fcols = P_S32(172), frows = P_S32(176);
         const float rw = P_F32(48);
@@ -941,8 +956,9 @@ extern "C" __global__ void AMP_EDGE_BOUNDS amp_post(Params P)
             }
             const u32 s = t >= 2u ? sb : sa;
             const u32 m = g + 8u * (t & 1u);
-            const int py = (ty0 + (int)(s >> 1)) * 4 + (int)(m >> 2), px = (tx0 + (int)(s & 1u)) * 4 + (int)(m & 3u);
-            const bool in_s = s == 0u ? inside[0] : s == 1u ? inside[1] : s == 2u ? inside[2] : inside[3];
+            const int ty_s = ty0 + (int)(s >> 1), tx_s = tx0 + (int)(s & 1u);
+            const int py = ty_s * 4 + (int)(m >> 2), px = tx_s * 4 + (int)(m & 3u);
+            const bool in_s = ty_s >= 0 && ty_s < TH && tx_s >= 0 && tx_s < TW;
             if (in_s && px >= 0 && py >= 0 && px < W && py < H && px < fcols && py < frows) {
                 float v0, v1, v2, alpha = 0.0f;
                 const float xn = __fdividef((float)px + 0.5f, (float)fcols), yn = __fdividef((float)py + 0.5f, (float)frows);

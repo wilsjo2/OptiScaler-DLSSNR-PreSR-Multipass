@@ -1,5 +1,6 @@
 #include "pch.h"
 
+#include "DlssNr_Image_Vk.h"
 #include "NrFp8_Vk.h"
 #include "NrHost_Vk.h"
 #include "../../standalone/NrCapture/nvfp4/NrFp8Sets.h"
@@ -10,7 +11,9 @@
 #include <atomic>
 #include <cstring>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
+#include <vector>
 
 namespace DlssNr::Fp8Vk
 {
@@ -22,24 +25,56 @@ namespace fs = std::filesystem;
 // CUDA Driver API packed-argument convention used by VK_NVX_binary_import.
 constexpr uintptr_t kParamBuffer = 1, kParamSize = 2;
 
-// A set's records on a device: read and uploaded when an evaluation first uses the set.
+struct BufferAlloc
+{
+    VkDevice device = VK_NULL_HANDLE;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    bool mapped = false;
+    explicit BufferAlloc(VkDevice d) : device(d) {}
+    ~BufferAlloc()
+    {
+        if (mapped)
+            vkUnmapMemory(device, memory);
+        if (buffer)
+            vkDestroyBuffer(device, buffer, nullptr);
+        if (memory)
+            vkFreeMemory(device, memory, nullptr);
+    }
+};
+
+struct RetiredStaging
+{
+    uint64_t eval = 0;
+    std::shared_ptr<BufferAlloc> staging;
+};
+
+// A set's records on a device: staged into DEVICE_LOCAL VRAM on first Begin().
 struct Weights
 {
     bool ready = false;
+    bool uploaded = false;
     std::string failure;
-    VulkanMemory memory;
+    std::shared_ptr<BufferAlloc> deviceBuffer;
+    std::shared_ptr<BufferAlloc> pendingStaging;
+    uint64_t address = 0;
+    uint64_t bytes = 0;
     uint64_t blendAt = 0; // our copy of the history blend weight, after the records
 };
 struct DeviceState
 {
     VkPhysicalDevice physical = VK_NULL_HANDLE;
     std::array<Weights, kMaxSets> sets;
+    std::vector<RetiredStaging> retiredStaging;
+    uint64_t evaluations = 0;
 };
 // An evaluation armed on a command buffer, counted from Model A's cc_cb_clear (launch 0).
 struct Armed
 {
     VkDevice device = VK_NULL_HANDLE;
     unsigned set = 0, index = 0, replaced = 0;
+    const Weights* weights = nullptr;
+    const Set* setPtr = nullptr;
     bool failed = false;
     std::string reason;
 };
@@ -78,6 +113,12 @@ State& S()
 
 uint64_t Key(VkCuFunctionNVX function) { return (uint64_t) function; }
 
+void CheckVk(VkResult result, const char* op)
+{
+    if (result != VK_SUCCESS)
+        throw std::runtime_error(std::string(op) + " failed (VkResult " + std::to_string(result) + ")");
+}
+
 Weights& LoadWeights(DeviceState& d, VkDevice device, const Set& set, unsigned n)
 {
     Weights& w = d.sets[n];
@@ -91,19 +132,74 @@ Weights& LoadWeights(DeviceState& d, VkDevice device, const Set& set, unsigned n
         if (blob.size() != set.binBytes)
             throw std::runtime_error(set.bin.string() + " changed after it was checked");
         w.blendAt = (blob.size() + 511) / 512 * 512;
-        const uint64_t bytes = (w.blendAt + 512 + 4096 + 255) / 256 * 256; // kernels read ahead of a record's end
-        w.memory = AllocateVulkanMemory(d.physical, device, bytes, true);
-        auto* mapped = static_cast<unsigned char*>(w.memory.mapped);
-        memset(mapped, 0, size_t(bytes));
-        memcpy(mapped, blob.data(), blob.size());
-        memcpy(mapped + w.blendAt, &kBlendWeight, 2);
+        w.bytes = (w.blendAt + 512 + 4096 + 255) / 256 * 256; // kernels read ahead of a record's end
+
+        auto bufferAddress =
+            reinterpret_cast<PFN_vkGetBufferDeviceAddressKHR>(vkGetDeviceProcAddr(device, "vkGetBufferDeviceAddressKHR"));
+        const bool legacyAddress = !bufferAddress;
+        if (legacyAddress)
+            bufferAddress = reinterpret_cast<PFN_vkGetBufferDeviceAddressEXT>(
+                vkGetDeviceProcAddr(device, "vkGetBufferDeviceAddressEXT"));
+        if (!bufferAddress)
+            throw std::runtime_error("Vulkan buffer device address function is unavailable");
+
+        auto dst = std::make_shared<BufferAlloc>(device);
+        VkBufferCreateInfo dstCi { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+        dstCi.size = w.bytes;
+        dstCi.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                      VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        CheckVk(vkCreateBuffer(device, &dstCi, nullptr, &dst->buffer), "create Vulkan FP8 device buffer");
+        VkMemoryRequirements dstReq {};
+        vkGetBufferMemoryRequirements(device, dst->buffer, &dstReq);
+        VkMemoryAllocateFlagsInfo flags { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO };
+        flags.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        VkMemoryAllocateInfo dstAi { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, legacyAddress ? nullptr : &flags };
+        dstAi.allocationSize = dstReq.size;
+        dstAi.memoryTypeIndex = FindVkMemoryType(d.physical, dstReq.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        if (dstAi.memoryTypeIndex == UINT32_MAX)
+            throw std::runtime_error("no Vulkan device-local memory type for FP8 weights");
+        CheckVk(vkAllocateMemory(device, &dstAi, nullptr, &dst->memory), "allocate Vulkan FP8 device memory");
+        CheckVk(vkBindBufferMemory(device, dst->buffer, dst->memory, 0), "bind Vulkan FP8 device buffer");
+        VkBufferDeviceAddressInfo bi { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
+        bi.buffer = dst->buffer;
+        w.address = bufferAddress(device, &bi);
+        if (!w.address)
+            throw std::runtime_error("Vulkan FP8 buffer device address is unavailable");
+
+        auto staging = std::make_shared<BufferAlloc>(device);
+        VkBufferCreateInfo stCi { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+        stCi.size = w.bytes;
+        stCi.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+        CheckVk(vkCreateBuffer(device, &stCi, nullptr, &staging->buffer), "create Vulkan FP8 staging buffer");
+        VkMemoryRequirements stReq {};
+        vkGetBufferMemoryRequirements(device, staging->buffer, &stReq);
+        VkMemoryAllocateInfo stAi { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+        stAi.allocationSize = stReq.size;
+        stAi.memoryTypeIndex = FindVkMemoryType(
+            d.physical, stReq.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        if (stAi.memoryTypeIndex == UINT32_MAX)
+            throw std::runtime_error("no Vulkan host-visible staging memory type for FP8 weights");
+        CheckVk(vkAllocateMemory(device, &stAi, nullptr, &staging->memory), "allocate Vulkan FP8 staging memory");
+        CheckVk(vkBindBufferMemory(device, staging->buffer, staging->memory, 0), "bind Vulkan FP8 staging buffer");
+        void* mapped = nullptr;
+        CheckVk(vkMapMemory(device, staging->memory, 0, w.bytes, 0, &mapped), "map Vulkan FP8 staging memory");
+        staging->mapped = true;
+        auto* dstBytes = static_cast<unsigned char*>(mapped);
+        memset(dstBytes, 0, size_t(w.bytes));
+        memcpy(dstBytes, blob.data(), blob.size());
+        memcpy(dstBytes + w.blendAt, &kBlendWeight, 2);
+
+        w.deviceBuffer = std::move(dst);
+        w.pendingStaging = std::move(staging);
         w.ready = true;
-        LOG_INFO("DLSS-NR Vulkan: FP8 set {} loaded ({} MB)", n, blob.size() >> 20);
+        LOG_INFO("DLSS-NR Vulkan: FP8 set {} staged for DEVICE_LOCAL VRAM ({} MB)", n, blob.size() >> 20);
         return w;
     }
     catch (const std::exception& error)
     {
-        w.memory = {};
+        w.deviceBuffer.reset();
+        w.pendingStaging.reset();
+        w.address = 0;
         w.failure = error.what();
         throw;
     }
@@ -148,9 +244,11 @@ void VKAPI_CALL hkCmdCuLaunchKernelNVX(VkCommandBuffer cmd, const VkCuLaunchInfo
 
     Armed& a = found->second;
     const auto function = s.functions.find(Key(info->function));
-    const std::string name = function != s.functions.end() ? function->second.name : "an unknown kernel";
+    static const std::string kUnknownKernel = "an unknown kernel";
+    const std::string& name = function != s.functions.end() ? function->second.name : kUnknownKernel;
+    const std::string_view nameView = name;
 
-    if (name == "cc_cb_clear")
+    if (nameView == "cc_cb_clear")
     {
         if (a.index && !a.failed)
             a.failed = true, a.reason = "the runtime started Model A twice in one evaluation";
@@ -160,7 +258,7 @@ void VKAPI_CALL hkCmdCuLaunchKernelNVX(VkCommandBuffer cmd, const VkCuLaunchInfo
     }
 
     // Before the network, after it, or after something did not match: launched as the runtime recorded it.
-    const Set& set = s.sets[a.set];
+    const Set& set = *a.setPtr;
     const unsigned at = a.index;
     if (at)
         ++a.index;
@@ -210,10 +308,10 @@ void VKAPI_CALL hkCmdCuLaunchKernelNVX(VkCommandBuffer cmd, const VkCuLaunchInfo
         return s.launch(cmd, info);
     }
 
-    const Weights& w = s.devices[a.device].sets[a.set];
+    const Weights& w = *a.weights;
     unsigned char edited[kMaxParams];
     memcpy(edited, block, size);
-    const uint64_t record = w.memory.address + e.offset;
+    const uint64_t record = w.address + e.offset;
     memcpy(edited + recordAt, &record, 8);
     if (e.blend)
     {
@@ -221,7 +319,7 @@ void VKAPI_CALL hkCmdCuLaunchKernelNVX(VkCommandBuffer cmd, const VkCuLaunchInfo
         memcpy(&theirs, edited + e.blend, 8);
         if (theirs)
         {
-            const uint64_t ours = w.memory.address + w.blendAt;
+            const uint64_t ours = w.address + w.blendAt;
             memcpy(edited + e.blend, &ours, 8);
         }
     }
@@ -383,10 +481,28 @@ void Begin(VkCommandBuffer cmd, VkDevice device, unsigned set)
         throw std::runtime_error("the FP8 launch hooks do not cover this device");
     if (set == 0 || set >= kMaxSets || !s.sets[set].present)
         throw std::runtime_error("FP8 set " + std::to_string(set) + " is not available");
-    LoadWeights(d->second, device, s.sets[set], set);
+    auto& dev = d->second;
+    if (!dev.retiredStaging.empty())
+        std::erase_if(dev.retiredStaging, [&](const RetiredStaging& r) { return dev.evaluations >= r.eval + 8; });
+    Weights& weights = LoadWeights(dev, device, s.sets[set], set);
+    if (!weights.uploaded && weights.pendingStaging)
+    {
+        VkBufferCopy region { 0, 0, weights.bytes };
+        vkCmdCopyBuffer(cmd, weights.pendingStaging->buffer, weights.deviceBuffer->buffer, 1, &region);
+        VkMemoryBarrier barrier { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &barrier,
+                             0, nullptr, 0, nullptr);
+        dev.retiredStaging.push_back({ dev.evaluations, std::move(weights.pendingStaging) });
+        weights.uploaded = true;
+    }
+    ++dev.evaluations;
     Armed armed;
     armed.device = device;
     armed.set = set;
+    armed.weights = &weights;
+    armed.setPtr = &s.sets[set];
     if (s.armed.insert_or_assign(cmd, std::move(armed)).second)
         s.armedCount.fetch_add(1, std::memory_order_release);
 }

@@ -20,7 +20,7 @@ float2 NrResizeChroma(float3 colour)
 
 float3 NrResizeLinear(float3 colour)
 {
-    return gPassthrough != 0 ? colour : SrgbToLinear(colour);
+    return NrPassthrough() ? colour : SrgbToLinear(colour);
 }
 
 float3 NrPairedResizeField(int2 pixel, int2 size)
@@ -97,11 +97,11 @@ float3 NrReconstructModel(float3 base, float2 uv, float3 carrier)
     bool dlss = gTransfer == 4;
     float3 field = dlss ? NrDecodeResizeField(NrBoundResizeCarrier(uv, carrier)) : NrSampleResizeField(uv, false);
     float3 result = NrRestoreResizeField(base, field);
-    if (dlss && gPassthrough == 0 && (gReversibleMode == 2 || gReversibleMode == 4))
+    if (dlss && !NrPassthrough() && (gReversibleMode == 2 || gReversibleMode == 4) && any(result >= 1))
     {
         float3 reference = NrRestoreResizeField(base, NrSampleResizeField(uv, true));
         // Reject a DLSS-only crossing of the HDR inverse's white pole.
-        if (any(result >= 1) && all(reference < 1)) result = reference;
+        if (all(reference < 1)) result = reference;
     }
     // Fit chroma around the requested luminance, preserving the lighting edit.
     float y = saturate(dot(result, kLuma));

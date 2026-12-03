@@ -87,22 +87,36 @@ auto DlssNr_Dx12::State::BeginInputHold(ID3D12GraphicsCommandList* cmd, NVSDK_NG
         nr.heldActive = false;
         ParkNrResource(nr.heldColor);
     }
+    const auto copyState = capture ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COPY_DEST;
+    {
+        BarrierBatch pre(cmd);
+        for (size_t i = 0; i < inputHold.textures.size(); ++i)
+            if (live[i] && inputHold.textures[i].frozen)
+                pre.Transition(live[i], states[i], copyState);
+        pre.Flush();
+    }
     for (size_t i = 0; i < inputHold.textures.size(); ++i)
     {
         auto* frozen = inputHold.textures[i].frozen;
         if (!live[i] || !frozen)
             continue;
-        // Preserve the original resource identities and arrival states for the game's upscaler.
-        const auto copyState = capture ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COPY_DEST;
-        Barrier(cmd, live[i], states[i], copyState);
         if (capture)
-        {
             cmd->CopyResource(frozen, live[i]);
-            Barrier(cmd, frozen, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        }
         else
             cmd->CopyResource(live[i], frozen);
-        Barrier(cmd, live[i], copyState, states[i]);
+    }
+    {
+        BarrierBatch post(cmd);
+        for (size_t i = 0; i < inputHold.textures.size(); ++i)
+        {
+            auto* frozen = inputHold.textures[i].frozen;
+            if (!live[i] || !frozen)
+                continue;
+            if (capture)
+                post.Transition(frozen, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            post.Transition(live[i], copyState, states[i]);
+        }
+        post.Flush();
     }
     inputHold.active = true;
     inputHold.parameters.Apply(params);

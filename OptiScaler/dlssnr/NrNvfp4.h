@@ -72,7 +72,7 @@ constexpr unsigned Current(unsigned preset)
 }
 constexpr bool UsesNativeHost(unsigned preset)
 {
-    return IsInt8(preset) || preset == ModelANvfp4 || IsPassInOne(preset);
+    return IsInt8(preset) || IsFp8(preset) || preset == ModelANvfp4 || IsPassInOne(preset);
 }
 constexpr bool IsKnown(unsigned preset)
 {

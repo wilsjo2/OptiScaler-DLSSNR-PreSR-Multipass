@@ -7,8 +7,29 @@ inline constexpr std::array<const char*, unsigned(GpuStage::Count)> GpuStageName
     "input motion", "encode", "NR", "private DLSS", "edge correction", "resolve", "HDR/labels", "FG motion", "FG encode", "edit transfer"};
 void Barrier(ID3D12GraphicsCommandList* commands, ID3D12Resource* resource,
              D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after);
+struct BarrierBatch {
+    D3D12_RESOURCE_BARRIER barriers[16]{};
+    UINT count = 0;
+    void Transition(ID3D12Resource* r, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) {
+        if (!r || before == after) return;
+        auto& b = barriers[count++];
+        b = {};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+    }
+    void Uav(ID3D12Resource* r = nullptr) {
+        auto& b = barriers[count++];
+        b = {};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        b.UAV.pResource = r;
+    }
+    void Flush(ID3D12GraphicsCommandList* c) {
+        if (count) { c->ResourceBarrier(count, barriers); count = 0; }
+    }
+};
 class Gpu {
 public:
+    static constexpr unsigned kFramesInFlight = 2;
     ComPtr<IDXGIFactory6> factory;
     ComPtr<IDXGIAdapter4> adapter;
     ComPtr<ID3D12Device> device;
@@ -20,7 +41,12 @@ public:
     UINT64 serial = 0;
     explicit Gpu(bool warp = false); // WARP: shader-only fixtures without the NVIDIA driver or NGX.
     bool Complete() const;
+    bool CanBegin() const;
+    bool SlotComplete(unsigned slot) const;
+    unsigned FrameSlotIndex() const { return activeSlot; }
+    unsigned NextSlotIndex() const { return nextSlot; }
     void WaitForCompletion(HANDLE stop);
+    void WaitForSlot(HANDLE stop);
     bool Drain(DWORD timeout = 5000);
     void Begin();
     void Submit();
@@ -39,8 +65,15 @@ public:
         D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS, bool shared = false);
     ComPtr<ID3D12Resource> Buffer(UINT64 bytes, D3D12_HEAP_TYPE type);
 private:
-    ComPtr<ID3D12CommandAllocator> lateAllocator;
-    ComPtr<ID3D12GraphicsCommandList> lateCommands; // (swapped with commands while late work is recorded)
+    struct FrameSlot {
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> commands;
+        ComPtr<ID3D12CommandAllocator> lateAllocator;
+        ComPtr<ID3D12GraphicsCommandList> lateCommands;
+        UINT64 serial = 0;
+    };
+    std::array<FrameSlot, kFramesInFlight> frames;
+    unsigned activeSlot = 0, nextSlot = 0;
     bool lateOpen = false, lateActive = false;
     bool mainSubmitted = false; // late work depends on this frame's main list
     Handle event;
@@ -55,5 +88,7 @@ private:
     std::array<unsigned, unsigned(GpuStage::Count)> timed{};
     std::array<bool, unsigned(GpuStage::Count)> timingActive{};
     bool recordingTimes = false, pendingTimes = false;
+    unsigned pendingTimesSlot = 0;
+    void WaitForSerial(UINT64 target, HANDLE stop);
 };
 }

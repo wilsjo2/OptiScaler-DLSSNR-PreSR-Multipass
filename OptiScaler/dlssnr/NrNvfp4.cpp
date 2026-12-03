@@ -13,9 +13,11 @@
 #include "../../standalone/NrCapture/nvfp4/NrNet4.h"
 #include "../../standalone/NrCapture/nvfp4/NrSwin4.h"
 
+#include <algorithm>
 #include <atomic>
 #include <exception>
 #include <mutex>
+#include <vector>
 
 namespace DlssNr::Nvfp4
 {
@@ -37,14 +39,23 @@ bool gRunning = false, gToldFailed = false;
 std::string gFp8Problem;    // the FP8 sets could not be loaded
 bool gFp8 = false;          // the evaluation in progress asked for an FP8 model
 unsigned long long gFp8Faults = 0, gFp8Completed = 0;
-// The INT8 models (NrHost): the whole pass is ours, on the own pass host.
-bool gInt8 = false;       // the evaluation in progress asked for an INT8 model
-bool gHostRan = false;    // ... and the host recorded it
-bool gLastInt8 = false;   // the last evaluation judged (OursRan) asked for an INT8 model
+// The INT8 and hosted FP8 models (NrHost): the whole pass is ours, on the own pass host.
+bool gHostOnly = false;     // the evaluation in progress runs wholly on the own pass host (INT8 or FP8)
+bool gHostRan = false;      // ... and the host recorded it
+bool gLastHostOnly = false; // the last evaluation judged (OursRan) ran wholly on the own pass host
 unsigned gHostProblemPreset = 0, gEvaluatingPreset = 0;
 std::string gHostProblem; // why the host could not be made or could not run
 std::atomic<unsigned> gComparisonShown { 0 };
 std::string gComparisonNote;
+// Cached positive SetComplete results for the currently configured asset folder (gAssets).
+// Failures are not cached so retries pick up a repaired install; Configure() clears both on reload.
+std::vector<unsigned> gFourBitCompleteSets;
+std::vector<unsigned> gFp8CompleteSets;
+
+bool HasCachedSet(const std::vector<unsigned>& sets, unsigned set)
+{
+    return std::find(sets.begin(), sets.end(), set) != sets.end();
+}
 
 void Say(const std::string& line)
 {
@@ -72,7 +83,9 @@ std::shared_ptr<void> CreateHost(ID3D12Device* device, unsigned preset, unsigned
 {
     try
     {
-        auto options = IsInt8(preset) ? NrHost::Int8Options(assets / L"int8") : NrHost::FourBitOptions(assets, false);
+        auto options = IsInt8(preset) ? NrHost::Int8Options(assets / L"int8")
+                     : IsFp8(preset)  ? NrHost::Fp8Options(assets / L"fp8")
+                                      : NrHost::FourBitOptions(assets, false);
         return NrPassRuntime::CreateTrackedHost(device, NrPassRuntime::Select(preset), std::move(options), width,
                                                 height);
     }
@@ -80,7 +93,7 @@ std::shared_ptr<void> CreateHost(ID3D12Device* device, unsigned preset, unsigned
     {
         std::lock_guard guard(gMutex);
         gHostProblemPreset = preset;
-        gHostProblem = std::string(IsInt8(preset) ? "INT8 model: " : "NVFP4 model: ") + e.what();
+        gHostProblem = std::string(IsInt8(preset) ? "INT8 model: " : IsFp8(preset) ? "FP8 model: " : "NVFP4 model: ") + e.what();
         Say("Could not create native NR model: " + std::string(e.what()));
         return {};
     }
@@ -92,7 +105,7 @@ bool RunHost(const std::shared_ptr<void>& host, ID3D12GraphicsCommandList* list,
         return false;
     {
         std::lock_guard guard(gMutex);
-        if (gOurs && !gInt8 && (!gOn || !gEnableProblem.empty() || !gSetMissing.empty()))
+        if (gOurs && !gHostOnly && (!gOn || !gEnableProblem.empty() || !gSetMissing.empty()))
             return false;
     }
     try
@@ -117,7 +130,7 @@ bool RunHost(const std::shared_ptr<void>& host, ID3D12GraphicsCommandList* list,
     {
         std::lock_guard guard(gMutex);
         gHostProblemPreset = gEvaluatingPreset;
-        gHostProblem = std::string(gInt8 ? "INT8 model: " : "NVFP4 model: ") + e.what();
+        gHostProblem = std::string(IsInt8(gEvaluatingPreset) ? "INT8 model: " : IsFp8(gEvaluatingPreset) ? "FP8 model: " : "NVFP4 model: ") + e.what();
         return false;
     }
 }
@@ -154,6 +167,8 @@ void Configure(bool wanted, const std::filesystem::path& assets)
         return;
     gOn = true;
     gAssets = assets;
+    gFourBitCompleteSets.clear();
+    gFp8CompleteSets.clear();
     gEnableProblem.clear();
     if (!gAskedDestroy)
     {
@@ -237,8 +252,10 @@ std::string Fp8AssetProblem(unsigned set)
 {
     if (!gOn) return "the FP8 models were not loaded";
     if (!gFp8Problem.empty()) return gFp8Problem;
+    if (HasCachedSet(gFp8CompleteSets, set)) return {};
     std::string missing;
     if (!NrFp8::SetComplete(set, &missing)) return "FP8 model unavailable: " + missing;
+    gFp8CompleteSets.push_back(set);
     return {};
 }
 }
@@ -256,9 +273,9 @@ bool BeginEvaluation(unsigned requestedPreset, ID3D12GraphicsCommandList* comman
     const auto model = NrPassRuntime::Select(requestedPreset);
     gOurs = model.backend != NrPassRuntime::Backend::Nvidia;
     gFp8 = model.backend == NrPassRuntime::Backend::Fp8;
-    gInt8 = model.backend == NrPassRuntime::Backend::Host;
+    gHostOnly = model.backend == NrPassRuntime::Backend::Host;
     gHostRan = false;
-    if (gInt8)
+    if (gHostOnly)
     {
         // The whole pass runs on the own pass host: none of the layers has anything to do.
         NrPassRuntime::Activate(model, commands);
@@ -289,11 +306,16 @@ bool BeginEvaluation(unsigned requestedPreset, ID3D12GraphicsCommandList* comman
         gSetMissing = "model " + std::to_string(requestedPreset) + " was removed from this build; choose another NR model";
     else if (gOurs && gOn && gEnableProblem.empty())
     {
-        // Every part of the model: a layer whose file of this set is absent would run another set's weights instead.
-        std::string file;
-        if (!NrSwin4::SetComplete(taken, &file) || !NrNet4::SetComplete(taken, &file) ||
-            !NrFfnV2::SetComplete(taken, &file))
-            gSetMissing = "a weight file of this model is missing or incomplete (OptiScaler/nvfp4/" + file + ")";
+        if (!HasCachedSet(gFourBitCompleteSets, taken))
+        {
+            // Every part of the model: a layer whose file of this set is absent would run another set's weights instead.
+            std::string file;
+            if (!NrSwin4::SetComplete(taken, &file) || !NrNet4::SetComplete(taken, &file) ||
+                !NrFfnV2::SetComplete(taken, &file))
+                gSetMissing = "a weight file of this model is missing or incomplete (OptiScaler/nvfp4/" + file + ")";
+            else
+                gFourBitCompleteSets.push_back(taken);
+        }
     }
     if (gOurs && (!gOn || !gSetMissing.empty() || !gEnableProblem.empty())) return false;
     NrPassRuntime::Activate(model, commands);
@@ -309,12 +331,14 @@ bool OursRan(bool whole)
     if (!gOurs)
         return true;
     gRefused.clear();
-    gLastInt8 = gInt8;
+    gLastHostOnly = gHostOnly;
     std::string why;
-    if (gInt8)
+    if (gHostOnly)
     {
         if (!gHostRan)
-            why = gHostProblem.empty() ? "the INT8 model's pass was not run" : gHostProblem;
+            why = gHostProblem.empty()
+                      ? (IsFp8(gEvaluatingPreset) ? "the FP8 model's pass was not run" : "the INT8 model's pass was not run")
+                      : gHostProblem;
     }
     else if (gFp8)
     {
@@ -361,7 +385,9 @@ bool OursRan(bool whole)
     if (why.empty())
     {
         if (!gRunning)
-            Say(gInt8 ? std::string("running: this pass is an INT8 model of ours on the own pass host")
+            Say(gHostOnly ? std::string(IsFp8(gEvaluatingPreset)
+                                            ? "running: this pass is an FP8 model of ours on the own pass host"
+                                            : "running: this pass is an INT8 model of ours on the own pass host")
                 : gFp8 ? "running: this pass is an FP8 model of ours (NVIDIA's kernels with our weights) | " + NrFp8::Status(false)
                        : "running: this pass is our 4-bit kernels | " + NrSwin4::Status(false) + " | " + NrNet4::Status(false));
         gRunning = true;
@@ -374,7 +400,8 @@ bool OursRan(bool whole)
     if (!gToldFailed)
     {
         gToldFailed = true;
-        Say(std::string("FAILED: the pass asked for ") + (gInt8 ? "an INT8" : gFp8 ? "an FP8" : "a 4-bit") +
+        Say(std::string("FAILED: the pass asked for ") +
+            (gHostOnly ? (IsFp8(gEvaluatingPreset) ? "an FP8" : "an INT8") : gFp8 ? "an FP8" : "a 4-bit") +
             " model and it did not run, so the pass is not applied (no fallback to the original model): " + gWhy);
     }
     return false;
@@ -395,8 +422,8 @@ std::string Problem()
     std::lock_guard guard(gMutex);
     if (!gRefused.empty())
         return gRefused;
-    // (An INT8 pass uses none of the layers: a layer that could not be switched on is not its problem.)
-    if (!gEnableProblem.empty() && !gLastInt8)
+    // (An INT8 or hosted FP8 pass uses none of the 4-bit layers: a layer that could not be switched on is not its problem.)
+    if (!gEnableProblem.empty() && !gLastHostOnly)
         return gEnableProblem;
     return gWhy;
 }

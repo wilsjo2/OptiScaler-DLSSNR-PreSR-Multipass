@@ -60,6 +60,7 @@ class App {
     std::jthread worker;
     Handle stop{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
     std::mutex mutex;
+    std::atomic<uint64_t> settingsVersion{0};
     Settings settings = LoadSettings();
     std::wstring status = L"Select a screen or window and the NR runtime. Ctrl+Alt+End stops capture.";
     std::atomic_bool restartRequired = false;

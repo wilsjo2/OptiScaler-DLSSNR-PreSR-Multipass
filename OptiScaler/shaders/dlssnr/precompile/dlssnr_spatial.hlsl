@@ -103,7 +103,8 @@ void CSMain(uint3 id : SV_DispatchThreadID)
     float depth = gSource1.Load(int3(depthPixel, 0)).x;
     float2 motionNative = gSource2.Load(int3(motionPixel, 0)).xy * gMotionScale;
     // Transform endpoints; the curve extends beyond frame edges for motion there.
-    float2 motionPacked = PwPack(nativePixel + motionNative) - PwPack(nativePixel);
+    // nativePixel == PwUnpack(pixel), so PwPack(nativePixel) == pixel identically.
+    float2 motionPacked = PwPack(nativePixel + motionNative) - pixel;
     gTarget0[id.xy] = depth;
 #ifdef VK_MODE
     gTarget1[id.xy] = float4(motionPacked, 0.0, 0.0);

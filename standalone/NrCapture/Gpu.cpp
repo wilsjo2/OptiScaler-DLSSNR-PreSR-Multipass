@@ -31,22 +31,36 @@ Gpu::Gpu(bool warp) : event(CreateEventW(nullptr, FALSE, FALSE, nullptr)),
     if (!device) throw std::runtime_error("An NVIDIA D3D12 adapter is required.");
     D3D12_COMMAND_QUEUE_DESC q{}; Check(device->CreateCommandQueue(&q, IID_PPV_ARGS(&queue)), "Command queue");
     Check(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)), "Fence");
-    Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator)), "Allocator");
-    Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
-        IID_PPV_ARGS(&commands)), "Command list");
-    Check(commands->Close(), "Close initial list");
+    for (auto& slot : frames) {
+        Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.allocator)), "Allocator");
+        Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.allocator.Get(), nullptr,
+            IID_PPV_ARGS(&slot.commands)), "Command list");
+        Check(slot.commands->Close(), "Close initial list");
+    }
+    allocator = frames[0].allocator;
+    commands = frames[0].commands;
 }
 bool Gpu::Complete() const {
     const auto value = fence->GetCompletedValue();
     if (value == UINT64_MAX) Check(device->GetDeviceRemovedReason(), "GPU removed");
     return value >= serial;
 }
-void Gpu::WaitForCompletion(HANDLE stop) {
-    if (Complete()) return;
-    if (frameEventSerial != serial) {
+bool Gpu::SlotComplete(unsigned slot) const {
+    const auto value = fence->GetCompletedValue();
+    if (value == UINT64_MAX) Check(device->GetDeviceRemovedReason(), "GPU removed");
+    return value >= frames[slot % kFramesInFlight].serial;
+}
+bool Gpu::CanBegin() const {
+    return SlotComplete(nextSlot);
+}
+void Gpu::WaitForSerial(UINT64 target, HANDLE stop) {
+    const auto value = fence->GetCompletedValue();
+    if (value == UINT64_MAX) Check(device->GetDeviceRemovedReason(), "GPU removed");
+    if (value >= target) return;
+    if (frameEventSerial != target) {
         Check(ResetEvent(frameEvent.value) ? S_OK : HRESULT_FROM_WIN32(GetLastError()), "Reset frame event");
-        Check(fence->SetEventOnCompletion(serial, frameEvent.value), "Frame completion event");
-        frameEventSerial = serial;
+        Check(fence->SetEventOnCompletion(target, frameEvent.value), "Frame completion event");
+        frameEventSerial = target;
     }
     // GPU completion wakes us immediately; the timeout only bounds visibility checks.
     // Keep this event separate from Drain so a stopped frame cannot wake a later drain.
@@ -54,41 +68,53 @@ void Gpu::WaitForCompletion(HANDLE stop) {
     if (MsgWaitForMultipleObjectsEx(2, waits, 20, QS_ALLINPUT, MWMO_INPUTAVAILABLE) == WAIT_FAILED)
         Check(HRESULT_FROM_WIN32(GetLastError()), "Wait for frame completion");
 }
+void Gpu::WaitForCompletion(HANDLE stop) {
+    WaitForSerial(serial, stop);
+}
+void Gpu::WaitForSlot(HANDLE stop) {
+    WaitForSerial(frames[nextSlot].serial, stop);
+}
 bool Gpu::BeginLate() {
     if (!lateSplit) return false;
     if (lateActive) throw std::runtime_error("Late GPU work is already being recorded.");
-    if (!lateCommands) {
-        Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&lateAllocator)), "Late allocator");
-        Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, lateAllocator.Get(), nullptr,
-            IID_PPV_ARGS(&lateCommands)), "Late command list");
-        Check(lateCommands->Close(), "Close initial late list");
+    auto& slot = frames[activeSlot];
+    if (!slot.lateCommands) {
+        Check(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot.lateAllocator)), "Late allocator");
+        Check(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, slot.lateAllocator.Get(), nullptr,
+            IID_PPV_ARGS(&slot.lateCommands)), "Late command list");
+        Check(slot.lateCommands->Close(), "Close initial late list");
     }
     if (!lateOpen) {
-        // Begin has seen every submission complete, the last late list among them.
-        Check(lateAllocator->Reset(), "Reset late allocator"); Check(lateCommands->Reset(lateAllocator.Get(), nullptr), "Reset late list");
-        lifetime.ResetRecording(lateCommands.Get()); lifetime.Record(lateCommands.Get());
+        // Begin has seen this slot's previous submission complete, including any late list.
+        Check(slot.lateAllocator->Reset(), "Reset late allocator");
+        Check(slot.lateCommands->Reset(slot.lateAllocator.Get(), nullptr), "Reset late list");
+        lifetime.ResetRecording(slot.lateCommands.Get()); lifetime.Record(slot.lateCommands.Get());
         lateOpen = true;
     }
-    commands.Swap(lateCommands); lateActive = true;
+    commands = slot.lateCommands; lateActive = true;
     return true;
 }
 void Gpu::EndLate() {
-    if (lateActive) { commands.Swap(lateCommands); lateActive = false; }
+    if (lateActive) { commands = frames[activeSlot].commands; lateActive = false; }
 }
 void Gpu::SubmitLate() {
     if (!lateOpen) return;
     if (!mainSubmitted) throw std::runtime_error("Cannot submit late work before its main list.");
     EndLate();
-    Check(lateCommands->Close(), "Close late list"); ID3D12CommandList* lists[]{lateCommands.Get()};
+    auto& slot = frames[activeSlot];
+    Check(slot.lateCommands->Close(), "Close late list"); ID3D12CommandList* lists[]{slot.lateCommands.Get()};
     queue->ExecuteCommandLists(1, lists); lifetime.Submitted(queue.Get(), 1, lists);
     Check(queue->Signal(fence.Get(), ++serial), "Signal late submission");
+    slot.serial = serial;
     lateOpen = false;
 }
 bool Gpu::Drain(DWORD timeout) {
     // An exception may leave BOTH lists merely recorded. Never execute the late
     // half without its encode, motion, field-read and resource-state transitions.
     if (lateOpen && !mainSubmitted) {
-        EndLate(); lateCommands->Close(); lifetime.ResetRecording(lateCommands.Get());
+        EndLate();
+        auto& slot = frames[activeSlot];
+        slot.lateCommands->Close(); lifetime.ResetRecording(slot.lateCommands.Get());
         lateOpen = false; recordingTimes = pendingTimes = false; timingActive.fill(false);
     } else SubmitLate(); // a submitted main list may still need its late half
     // Covers an external capture-copy wait even if no processing list followed it.
@@ -97,20 +123,35 @@ bool Gpu::Drain(DWORD timeout) {
         Check(fence->SetEventOnCompletion(serial, event.value), "Fence completion event");
         if (WaitForSingleObject(event.value, timeout) != WAIT_OBJECT_0) return false;
     }
-    lifetime.ResetRecording(commands.Get()); lifetime.Collect();
+    for (auto& slot : frames) {
+        lifetime.ResetRecording(slot.commands.Get());
+        if (slot.lateCommands) lifetime.ResetRecording(slot.lateCommands.Get());
+    }
+    lifetime.Collect();
     return true;
 }
 void Gpu::Begin() {
-    if (!Complete()) throw std::runtime_error("Cannot reuse unfinished frame resources.");
+    if (!CanBegin()) throw std::runtime_error("Cannot reuse unfinished frame resources.");
     if (lateOpen) throw std::runtime_error("Submit or drain pending late work before beginning another frame.");
     EndLate(); mainSubmitted = false;
-    Check(allocator->Reset(), "Reset allocator"); Check(commands->Reset(allocator.Get(), nullptr), "Reset list");
-    lifetime.ResetRecording(commands.Get()); lifetime.Collect(); lifetime.Record(commands.Get());
+    activeSlot = nextSlot;
+    nextSlot = (nextSlot + 1) % kFramesInFlight;
+    auto& slot = frames[activeSlot];
+    allocator = slot.allocator;
+    commands = slot.commands;
+    Check(slot.allocator->Reset(), "Reset allocator");
+    Check(slot.commands->Reset(slot.allocator.Get(), nullptr), "Reset list");
+    lifetime.ResetRecording(slot.commands.Get());
+    if (slot.lateCommands) lifetime.ResetRecording(slot.lateCommands.Get());
+    lifetime.Collect();
+    lifetime.Record(slot.commands.Get());
 }
 void Gpu::Submit() {
-    Check(commands->Close(), "Close list"); ID3D12CommandList* lists[]{commands.Get()};
+    auto& slot = frames[activeSlot];
+    Check(slot.commands->Close(), "Close list"); ID3D12CommandList* lists[]{slot.commands.Get()};
     queue->ExecuteCommandLists(1, lists); mainSubmitted = true; lifetime.Submitted(queue.Get(), 1, lists);
     Check(queue->Signal(fence.Get(), ++serial), "Signal submission");
+    slot.serial = serial;
 }
 ComPtr<ID3D12Resource> Gpu::Texture(UINT w, UINT h, DXGI_FORMAT format, D3D12_RESOURCE_STATES state, bool shared) {
     D3D12_RESOURCE_DESC d{}; d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D; d.Width = w; d.Height = h;

@@ -13,6 +13,9 @@ public:
     ~Presentation();
     void Resize(UINT width, UINT height);
     void BeginFrame(unsigned targetFps = 0);
+    // When non-FG and the swapchain supports UAV, returns the current backbuffer transitioned to UNORDERED_ACCESS
+    // so Processor can write the final pass directly without a full-res CopyResource.
+    ID3D12Resource* PrepareDirectOutput();
     void Copy(ID3D12Resource* output, bool reset = false, ID3D12Resource* sceneMotion = nullptr);
     void Present();
     void RefreshVisibility();
@@ -28,6 +31,7 @@ public:
 private:
     bool ControlsFocused() const { return controls && GetForegroundWindow() == controls; }
     void Order();
+    void CacheBackbuffers(UINT count);
     bool flipWindow = false;
     HANDLE latencyWait = nullptr; // the flip window's frame-latency object (owned by the swapchain)
     Gpu& gpu;
@@ -37,6 +41,16 @@ private:
     HMONITOR whiteMonitor = nullptr;
     ULONGLONG whiteQueriedAt = 0;
     float desktopWhite = 203.0f / 80.0f;
+    mutable HMONITOR hdrMonitor = nullptr;
+    mutable ULONGLONG hdrQueriedAt = 0;
+    mutable bool cachedHdr = false;
+    bool cachedVisible = false;
+    RECT cachedBounds{};
+    HWND cachedAfter = nullptr;
+    bool cachedControlsFocused = false;
+    bool uavBackbuffer = false;
+    std::array<ComPtr<ID3D12Resource>, 3> backbuffers;
+    ID3D12Resource* directTarget = nullptr;
     ComPtr<IDXGISwapChain3> swapchain;
     ComPtr<IDCompositionDevice> composition;
     ComPtr<IDCompositionTarget> target;

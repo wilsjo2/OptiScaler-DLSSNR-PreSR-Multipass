@@ -26,7 +26,7 @@ void Gpu::Time(GpuStage stage, bool end) {
 void Gpu::ResolveTimings() {
     if (!recordingTimes) return;
     // (late work holds timestamps too: they are read at the end of its list)
-    auto* list = lateOpen && !lateActive ? lateCommands.Get() : commands.Get();
+    auto* list = lateOpen && !lateActive ? frames[activeSlot].lateCommands.Get() : commands.Get();
     for (unsigned i = 0; i < timed.size(); ++i) {
         if (timingActive[i]) throw std::runtime_error("GPU stage timing ended with an open interval.");
         if (timed[i]) {
@@ -35,10 +35,10 @@ void Gpu::ResolveTimings() {
                 timeReadback.Get(), query * sizeof(UINT64));
         }
     }
-    recordingTimes = false; pendingTimes = true;
+    recordingTimes = false; pendingTimes = true; pendingTimesSlot = activeSlot;
 }
 bool Gpu::TakeTimings(std::array<double, unsigned(GpuStage::Count)>& milliseconds) {
-    if (!pendingTimes || lateOpen || !Complete()) return false;
+    if (!pendingTimes || lateOpen || !SlotComplete(pendingTimesSlot)) return false;
     void* mapped = nullptr; D3D12_RANGE range{0, timed.size() * MaxTimingIntervals * 2 * sizeof(UINT64)};
     Check(timeReadback->Map(0, &range, &mapped), "GPU stage timing readback");
     const auto* stamps = static_cast<const UINT64*>(mapped);

@@ -303,6 +303,11 @@ struct Host::Impl : ArenaLayout {
     }
     std::pair<unsigned, unsigned> arch{0, 0};
     std::string kindText;
+    // NvAPI CUDA descriptor handles encode only the heap slot index (view/sampler offset), never the resource pointer.
+    // Caching handles per ring slot eliminates all 4 per-frame NvAPI calls after warmup while keeping the 16-slot ring
+    // rotation intact and avoiding any stale-pointer hazard when callers recycle ID3D12Resource allocations.
+    std::array<std::array<uint64_t, 3>, kRing> ringTexHandles{};
+    std::array<uint64_t, kRing> ringSurfHandles{};
 
     D3D12_CPU_DESCRIPTOR_HANDLE ViewCpu(UINT i) const { auto h = views->GetCPUDescriptorHandleForHeapStart(); h.ptr += SIZE_T(i) * viewStride; return h; }
     D3D12_CPU_DESCRIPTOR_HANDLE SamplerCpu(UINT i) const { auto h = samplers->GetCPUDescriptorHandleForHeapStart(); h.ptr += SIZE_T(i) * samplerStride; return h; }
@@ -403,8 +408,8 @@ std::unique_ptr<Host> Host::Create(ID3D12Device* device, const Options& options,
     std::set<std::string> codes;
     for (const auto& [folder, code0] : options.kernels) {
         std::string code = code0.empty() ? options.code : code0;
-        // (RTX 40: the sm86 cubins run there, compute capability 8.6 code on 8.9, until an sm89 build exists.)
-        if (code.empty()) code = IsAmpere(i->arch) || IsAda(i->arch) ? "sm86" : IsBlackwell2(i->arch) ? "sm120" : "";
+        // RTX 40 prefers native sm89 cubins when present and falls back per-file to sm86 in ModuleFile().
+        if (code.empty()) code = IsAmpere(i->arch) ? "sm86" : IsAda(i->arch) ? "sm89" : IsBlackwell2(i->arch) ? "sm120" : "";
         if (code.empty()) Fail("this GPU (architecture 0x" + [&] { char b[16]; snprintf(b, sizeof b, "%x", i->arch.first); return std::string(b); }() + ") is not an RTX 30, 40 or 50 series GPU");
         const bool labOnly = code == "sm86ptx" || code == "nvidia";
         if (labOnly && !options.lab) Fail("the " + code + " code is a lab reference only (set NR_HOST_LAB=1)");
@@ -458,24 +463,27 @@ std::unique_ptr<Host> Host::Create(ID3D12Device* device, const Options& options,
                 std::vector<unsigned char> forwarded;
                 auto launch = op.base;
                 launch.pParams = incoming.pParams;
-                if (recordOffset >= 0 && !op.record) {
-                    if (!owner->records)
-                        owner->records = RecordsFor(owner->device.Get(), owner->options.plan.parent_path(), "mixed_set", 1);
-                    const auto rec = owner->records->offsets.find(l.idx);
-                    if (rec == owner->records->offsets.end() || rec->second.second != l.name)
-                        Fail("missing trained FP8 equivalent for launch " + std::to_string(l.idx));
-                    const uint64_t address = owner->records->buffer->GetGPUVirtualAddress() + rec->second.first;
-                    // An advanced layer may have already made a copy with rewired input/output addresses.
-                    if (incoming.pParams != l.parameters.data()) {
-                        const auto bytes = static_cast<const unsigned char*>(incoming.pParams);
-                        forwarded.assign(bytes, bytes + incoming.paramSize);
-                        memcpy(forwarded.data() + recordOffset, &address, sizeof address);
-                        launch.pParams = forwarded.data();
+                {
+                    std::lock_guard g(g_mutex);
+                    if (recordOffset >= 0 && !op.record) {
+                        if (!owner->records)
+                            owner->records = RecordsFor(owner->device.Get(), owner->options.plan.parent_path(), "mixed_set", 1);
+                        const auto rec = owner->records->offsets.find(l.idx);
+                        if (rec == owner->records->offsets.end() || rec->second.second != l.name)
+                            Fail("missing trained FP8 equivalent for launch " + std::to_string(l.idx));
+                        const uint64_t address = owner->records->buffer->GetGPUVirtualAddress() + rec->second.first;
+                        // An advanced layer may have already made a copy with rewired input/output addresses.
+                        if (incoming.pParams != l.parameters.data()) {
+                            const auto bytes = static_cast<const unsigned char*>(incoming.pParams);
+                            forwarded.assign(bytes, bytes + incoming.paramSize);
+                            memcpy(forwarded.data() + recordOffset, &address, sizeof address);
+                            launch.pParams = forwarded.data();
+                        }
+                        memcpy(l.parameters.data() + recordOffset, &address, sizeof address);
+                        op.record = address;
                     }
-                    memcpy(l.parameters.data() + recordOffset, &address, sizeof address);
-                    op.record = address;
+                    launch.hFunction = op.base.hFunction = FunctionFor(owner->device.Get(), kernel);
                 }
-                launch.hFunction = op.base.hFunction = FunctionFor(owner->device.Get(), kernel);
                 return op.driver(list, &launch, 1);
             };
         } else {
@@ -620,7 +628,6 @@ std::unique_ptr<Host> Host::Create(ID3D12Device* device, const Options& options,
 }
 
 void Host::Evaluate(ID3D12GraphicsCommandList* commands, ID3D12Resource* colour, ID3D12Resource* motion, ID3D12Resource* output, const Settings& s, bool reset) {
-    std::lock_guard g(g_mutex);
     Impl& m = *impl;
     if (!colour || !output) Fail("no colour or output resource");
     const auto cd = colour->GetDesc(), od = output->GetDesc();
@@ -642,10 +649,14 @@ void Host::Evaluate(ID3D12GraphicsCommandList* commands, ID3D12Resource* colour,
     if (!resetFrame) m.Srv(motion, base + 1);
     if (!graded) m.Srv(output, base + 2);
     m.Uav(output, base + 3);
-    const uint64_t colourTex = m.TexHandle(base + 0, 0);
-    const uint64_t motionTex = motion && !resetFrame ? m.TexHandle(base + 1, 0) : 0;
-    const uint64_t outputTex = graded ? 0 : m.TexHandle(base + 2, 0);
-    const uint64_t outputSurf = m.SurfHandle(base + 3);
+    if (!m.ringTexHandles[slot][0]) m.ringTexHandles[slot][0] = m.TexHandle(base + 0, 0);
+    if (!resetFrame && !m.ringTexHandles[slot][1]) m.ringTexHandles[slot][1] = m.TexHandle(base + 1, 0);
+    if (!graded && !m.ringTexHandles[slot][2]) m.ringTexHandles[slot][2] = m.TexHandle(base + 2, 0);
+    if (!m.ringSurfHandles[slot]) m.ringSurfHandles[slot] = m.SurfHandle(base + 3);
+    const uint64_t colourTex = m.ringTexHandles[slot][0];
+    const uint64_t motionTex = motion && !resetFrame ? m.ringTexHandles[slot][1] : 0;
+    const uint64_t outputTex = graded ? 0 : m.ringTexHandles[slot][2];
+    const uint64_t outputSurf = m.ringSurfHandles[slot];
     ID3D12DescriptorHeap* heaps[] = {m.views.Get(), m.samplers.Get()};
     commands->SetDescriptorHeaps(2, heaps);
     const uint64_t recordBase = m.records ? m.records->buffer->GetGPUVirtualAddress() : 0;
@@ -664,53 +675,70 @@ void Host::Evaluate(ID3D12GraphicsCommandList* commands, ID3D12Resource* colour,
     struct HostLaunching { HostLaunching() { t_hostLaunching = true; } ~HostLaunching() { t_hostLaunching = false; } } launching;
     const uint64_t preparedBase = m.prepared ? m.prepared->GetGPUVirtualAddress() : 0;
     if (m.prepared && !m.preparedDone) {     // the first evaluation turns the records into the kernels' own layout
-        struct PrepareParams { uint64_t in, out; uint32_t inBytes, outBytes; int32_t launch, pad; } pp{};
+        struct PrepareParams { uint64_t in, out; uint32_t inBytes, outBytes; int32_t launch, pad; };
+        std::vector<PrepareParams> prepArgs;
+        std::vector<NVAPI_CU_KERNEL_LAUNCH_PARAMS> prepBatch;
+        prepArgs.reserve(m.prepareFunctions.size());
+        prepBatch.reserve(m.prepareFunctions.size());
         for (const auto& [idx, function] : m.prepareFunctions) {
+            PrepareParams pp{};
             pp.in = recordBase + m.records->offsets.at(idx).first;
             pp.out = preparedBase + m.preparedOffset.at(idx);
             pp.inBytes = uint32_t(m.records->bytes.at(idx));
             pp.outBytes = uint32_t(m.preparedBytes.at(idx));
             pp.launch = idx;
+            prepArgs.push_back(pp);
             NVAPI_CU_KERNEL_LAUNCH_PARAMS p{};
             p.hFunction = function;
             p.gridDim = {std::max(1u, std::min(1024u, (pp.outBytes + 1023) / 1024)), 1, 1};
             p.blockDim = {256, 1, 1};
-            p.pParams = &pp;
             p.paramSize = sizeof pp;
-            const auto status = launch(commands, &p, 1);
-            if (status != NVAPI_OK) NvCheck(status, "preparing the record of launch " + std::to_string(idx));
+            prepBatch.push_back(p);
+        }
+        for (size_t k = 0; k < prepBatch.size(); ++k) {
+            prepBatch[k].pParams = &prepArgs[k];
+            const auto status = launch(commands, &prepBatch[k], 1);
+            if (status != NVAPI_OK) NvCheck(status, "preparing weight records");
         }
         D3D12_RESOURCE_BARRIER b{};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         commands->ResourceBarrier(1, &b);
         m.preparedDone = true;
     }
+    // NOTE: Always call NvAPI_D3D12_LaunchCuKernelChain with numKernels == 1 (matching nvngx_dlssnr.dll).
+    // Passing numKernels > 1 implicitly serializes consecutive launches inside the driver and breaks GPU overlap
+    // across flag-synchronized Swin / Split-512 / ViT chains (~0.8-1.0 ms regression at 4K).
     for (PlanLaunch* l : m.order) {
-        if (l->styles == "graded" && !graded) continue;
-        const bool barrier = l->barrier || m.options.barriersAll;
+        if (l->gradedOnly && !graded) continue;
+        // Launch 0 (cc_cb_clear) only writes [arena, flagBytes), disjoint from launch 1 (pre) which writes t0.
+        // Launch 155 (copy -> history) and launch 156 (grade -> output) both read netout after launch 154's barrier
+        // and write disjoint surfaces, so neither needs a barrier between them.
+        const bool skipRedundantBarrier = !m.options.barriersAll && (l->idx == 1 || l->idx == 156);
+        const bool barrier = m.options.barriersAll || (l->barrier && !skipRedundantBarrier);
         if (barrier) {
             D3D12_RESOURCE_BARRIER b{};
             b.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
             b.UAV.pResource = nullptr;
             commands->ResourceBarrier(1, &b);
         }
-        FrameParameters(*l, geo, m.plan.grades, s, handles, resetFrame, graded, m.sinceReset);
+        if (!l->dynamicFields.empty())
+            FrameParameters(*l, geo, m.plan.grades, s, handles, resetFrame, graded, m.sinceReset);
         auto& block = l->parameters;
         auto p = l->dispatch;
         p.pParams = block.data();
         if (m.trace)
             m.trace << m.evaluations << "," << l->idx << "," << l->name << "," << p.gridDim.x << "x" << p.gridDim.y << "x" << p.gridDim.z << "," << p.blockDim.x << "x" << p.blockDim.y << "x"
                     << p.blockDim.z << "," << p.dynSharedMemBytes << "," << l->params << "," << Hex(block.data(), l->params) << "\n";
-        NvAPI_Status status;
         if (l->fourBit) {
             NrFourBitPlan::Scope scope(*l->fourBit);
-            status = NrPassBorrow::SubmitOwned(NrNet4::SubmitNative, l->name.c_str(), commands, &p, 1);
+            const auto status = NrPassBorrow::SubmitOwned(NrNet4::SubmitNative, l->name.c_str(), commands, &p, 1);
+            if (status != NVAPI_OK) {
+                const auto detail = !l->fourBit->failure.empty() ? ": " + l->fourBit->failure : "";
+                NvCheck(status, "launch " + std::to_string(l->idx) + " (" + l->name + ")" + detail);
+            }
         } else {
-            status = launch(commands, &p, 1);
-        }
-        if (status != NVAPI_OK) {
-            const auto detail = l->fourBit && !l->fourBit->failure.empty() ? ": " + l->fourBit->failure : "";
-            NvCheck(status, "launch " + std::to_string(l->idx) + " (" + l->name + ")" + detail);
+            const auto status = launch(commands, &p, 1);
+            if (status != NVAPI_OK) NvCheck(status, "launch " + std::to_string(l->idx) + " (" + l->name + ")");
         }
         if (timed) { commands->EndQuery(m.timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, query++); m.timedLaunches[timingSlot].push_back(l); }
     }
@@ -741,18 +769,9 @@ std::string Host::Status() const {
            std::to_string(impl->evaluations) + " evaluations";
 }
 
-bool Requested(ID3D12Device* device) {
+bool Requested(ID3D12Device*) {
     const std::wstring v = Env(L"NR_HOST");
-    if (!v.empty()) return v != L"0";
-    if (!device) return false;
-    // Unset: on by itself where NVIDIA's runtime refuses the GPU (below the RTX 50 series), so an FP8 model runs there.
-    std::lock_guard g(g_mutex);
-    auto& cached = Devices()[device].hostFp8;
-    if (cached) return *cached;
-    bool own = false;
-    try { const auto a = Architecture(device); own = IsAmpere(a) || IsAda(a); } catch (const std::exception&) {}
-    cached = own;
-    return own;
+    return v.empty() || v != L"0";
 }
 
 Options FromEnvironment(const fs::path& exeDir) {
@@ -814,7 +833,23 @@ Options Int8Options(const fs::path& folder) {
     o.recordsName = "int8_set";
     o.kernels.push_back({folder, std::string()});
     o.code = Narrow(Env(L"NR_HOST_CODE"));
-    if (!o.code.empty() && o.code != "sm86" && o.code != "sm120") Fail("NR_HOST_CODE must be sm86 or sm120 for the INT8 models");
+    if (!o.code.empty() && o.code != "sm86" && o.code != "sm89" && o.code != "sm120") Fail("NR_HOST_CODE must be sm86, sm89 or sm120 for the INT8 models");
+    o.barriersAll = Env(L"NR_HOST_BARRIERS") == L"all";
+    o.trace = Env(L"NR_HOST_TRACE");
+    o.report = Env(L"NR_HOST_REPORT");
+    o.timing = Env(L"NR_HOST_TIMING");
+    return o;
+}
+
+Options Fp8Options(const fs::path& folder) {
+    Options o;
+    o.enabled = true;
+    o.plan = folder / "modelA_fp8.plan";
+    o.records = folder;
+    o.recordsName = "fp8_set";
+    o.kernels.push_back({folder, std::string()});
+    o.code = Narrow(Env(L"NR_HOST_CODE"));
+    if (!o.code.empty() && o.code != "sm86" && o.code != "sm89" && o.code != "sm120") Fail("NR_HOST_CODE must be sm86, sm89 or sm120 for the FP8 models");
     o.barriersAll = Env(L"NR_HOST_BARRIERS") == L"all";
     o.trace = Env(L"NR_HOST_TRACE");
     o.report = Env(L"NR_HOST_REPORT");

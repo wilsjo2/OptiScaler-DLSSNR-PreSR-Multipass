@@ -7,7 +7,7 @@ class Motion {
 public:
     explicit Motion(Gpu& gpu);
     void Resize(UINT width, UINT height);
-    void Reset() { history = false; pendingCut = false; }
+    void Reset() { history = false; pendingCut.fill(false); lastSubmittedSlot = -1; }
     // Input must be NON_PIXEL_SHADER_RESOURCE. Everything is recorded into the
     // host's open list: nothing is submitted or waited for here. The shader
     // zeroes the vectors of a scene-cut frame itself; the four-byte cut count
@@ -24,11 +24,14 @@ private:
     static constexpr UINT Levels = 4, DescriptorCount = (Levels * 2 + 1) * 5;
     Gpu& gpu;
     UINT width = 0, height = 0, frame = 0, stride = 0;
-    bool history = false, pendingCut = false;
-    UINT pendingCutLimit = 0;
+    bool history = false;
+    std::array<bool, Gpu::kFramesInFlight> pendingCut{};
+    std::array<UINT, Gpu::kFramesInFlight> pendingCutLimit{};
+    int lastSubmittedSlot = -1;
     std::array<std::array<ComPtr<ID3D12Resource>, Levels>, 2> luma;
     std::array<ComPtr<ID3D12Resource>, Levels> flow;
-    ComPtr<ID3D12Resource> vectors, cuts, readback;
+    ComPtr<ID3D12Resource> vectors, cuts;
+    std::array<ComPtr<ID3D12Resource>, Gpu::kFramesInFlight> readback;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12DescriptorHeap> heap;
     std::array<ComPtr<ID3D12PipelineState>, 3> shaders;

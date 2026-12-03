@@ -24,6 +24,7 @@ private:
         ComPtr<ID3D12Resource> resource;
         ComPtr<ID3D11UnorderedAccessView> uav;
         uint64_t sequence = 0;
+        uint64_t copySerial = 0;
         double timestamp = 0;
         UINT width = 0, height = 0;
         bool writing = false;
@@ -38,7 +39,8 @@ private:
     ComPtr<ID3D11Texture2D> readable;
     ComPtr<ID3D11ShaderResourceView> readableView;
     Handle copiedEvent;
-    std::array<Slot, 3> slots;
+    std::array<Slot, 4> slots;
+    std::array<int, Gpu::kFramesInFlight> pinned{-1, -1};
     mutable std::mutex mutex;
     int reading = -1;
     uint64_t sequence = 0, consumed = 0, copySerial = 0;

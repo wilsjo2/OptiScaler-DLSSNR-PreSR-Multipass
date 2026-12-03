@@ -148,6 +148,17 @@ inline std::vector<std::pair<std::string, int64_t>> OwnArrays(const std::string&
 
 // ---- the plan ---------------------------------------------------------------------------------------------------------
 enum class Code { Zero, U32, I, F, Rcp, TF, TRcp, Ptr, Flags, ClearBase, Record, Blend, Tex, Surf, Mv, Style, Seed };
+enum class DynKind : uint8_t {
+    TF, TexColour, TexHistory, TexMotion, TexNetout, TexInputCopy, TexCopySrc,
+    SurfOutput, SurfHistory, SurfNetout, SurfInputCopy, SurfOut154,
+    MvX, MvY, StyleTone, StyleStructure, StyleCode, StyleSkin, StyleOther, StyleIntensity, StyleGrade, Seed
+};
+struct DynamicField {
+    uint32_t off = 0;
+    DynKind kind = DynKind::Seed;
+    uint32_t arg = 0;
+    float value = 0.f;
+};
 struct Field {
     uint32_t off = 0, size = 0;
     Code code = Code::Zero;
@@ -160,7 +171,9 @@ struct LaunchFields {
     uint32_t params = 0;
     int sx = 0, sy = 0;
     bool barrier = false;
+    bool gradedOnly = false;
     std::vector<Field> fields;
+    std::vector<DynamicField> dynamicFields;
     std::vector<unsigned char> parameters;
 };
 struct PlanTensor { std::string name, kind; int a = 0, b = 0; int first = 0, last = 0; };
@@ -219,6 +232,7 @@ template<class PlanLaunch> ModelPlan<PlanLaunch> ReadPlan(const fs::path& path) 
             int barrier = 0;
             if (!(w >> barrier)) bad("barrier");
             l.barrier = barrier != 0;
+            l.gradedOnly = l.styles == "graded";
             if (l.idx < kFirst || l.idx > kLast) bad("launch number");
             if (!l.params || l.params > 4096) bad("invalid CUDA parameter block size");
             p.launches.push_back(std::move(l));
@@ -412,7 +426,12 @@ inline void ReadFolder(const fs::path& folder, const std::string& code, Choices&
 inline std::string ModuleFile(const KernelChoice& c) {
     if (c.code == "sm86") return c.file + ".sm86.cubin";
     if (c.code == "sm86ptx") return c.file + ".sm86.ptx.fatbin";
-    if (c.code == "sm89") return c.file + ".sm89.cubin";
+    if (c.code == "sm89") {
+        const std::string native = c.file + ".sm89.cubin";
+        std::error_code ec;
+        if (fs::exists(c.folder / native, ec)) return native;
+        return c.file + ".sm86.cubin";
+    }
     return c.file + ".sm120.cubin";                 // sm120, nvidia
 }
 
@@ -428,29 +447,77 @@ inline uint64_t TensorBytes(const PlanTensor& t, const Geometry& g) {
 }
 inline void BindParameters(LaunchFields& launch, const Geometry& geo, const auto& layout, uint64_t arena,
                            uint64_t record, uint64_t blend) {
-    launch.parameters.resize(launch.params);
-    std::erase_if(launch.fields, [&](const Field& f) {
-        const auto write = [&](auto value) { memcpy(launch.parameters.data() + f.off, &value, sizeof(value)); };
+    launch.parameters.assign(launch.params, 0);
+    launch.dynamicFields.clear();
+    const auto write = [&](uint32_t off, auto value) { memcpy(launch.parameters.data() + off, &value, sizeof(value)); };
+    for (const Field& f : launch.fields) {
         switch (f.code) {
         case Code::Zero: break;
-        case Code::U32: write(uint32_t(f.value)); break;
-        case Code::I: write(int32_t(geo.Symbol(f.sym))); break;
-        case Code::F: write(float(geo.Symbol(f.sym))); break;
-        case Code::Rcp: write(float(1.0 / double(geo.Symbol(f.sym)))); break;
-        case Code::Ptr: write(arena + layout.tensorBase + layout.tensorOffset.at(size_t(f.value))); break;
+        case Code::U32: write(f.off, uint32_t(f.value)); break;
+        case Code::I: write(f.off, int32_t(geo.Symbol(f.sym))); break;
+        case Code::F: write(f.off, float(geo.Symbol(f.sym))); break;
+        case Code::Rcp: write(f.off, float(1.0 / double(geo.Symbol(f.sym)))); break;
+        case Code::Ptr: write(f.off, arena + layout.tensorBase + layout.tensorOffset.at(size_t(f.value))); break;
         case Code::Flags: {
             const auto flags = layout.flagOffset.find({int(int64_t(f.value)), f.sym});
             if (flags == layout.flagOffset.end()) Fail("launch " + std::to_string(launch.idx) + ": missing " + f.sym + " flags");
-            write(arena + flags->second);
+            write(f.off, arena + flags->second);
             break;
         }
-        case Code::ClearBase: write(arena); break;
-        case Code::Record: write(record); break;
-        case Code::Blend: write(blend); break;
-        default: return false;
+        case Code::ClearBase: write(f.off, arena); break;
+        case Code::Record: write(f.off, record); break;
+        case Code::Blend: write(f.off, blend); break;
+        case Code::TF: launch.dynamicFields.push_back({f.off, DynKind::TF, 0, float(geo.Symbol(f.sym))}); break;
+        case Code::TRcp: launch.dynamicFields.push_back({f.off, DynKind::TF, 0, float(1.0 / double(geo.Symbol(f.sym)))}); break;
+        case Code::Tex: {
+            DynKind k = DynKind::TexColour;
+            if (f.sym == "colour") k = DynKind::TexColour;
+            else if (f.sym == "history") k = DynKind::TexHistory;
+            else if (f.sym == "motion") k = DynKind::TexMotion;
+            else if (f.sym == "netout") k = DynKind::TexNetout;
+            else if (f.sym == "inputcopy") k = DynKind::TexInputCopy;
+            else if (f.sym == "copysrc") k = DynKind::TexCopySrc;
+            else Fail("unknown texture role " + f.sym);
+            launch.dynamicFields.push_back({f.off, k, 0, 0.f});
+            break;
         }
-        return true;
-    });
+        case Code::Surf: {
+            DynKind k = DynKind::SurfOutput;
+            if (f.sym == "output") k = DynKind::SurfOutput;
+            else if (f.sym == "history") k = DynKind::SurfHistory;
+            else if (f.sym == "netout") k = DynKind::SurfNetout;
+            else if (f.sym == "inputcopy") k = DynKind::SurfInputCopy;
+            else if (f.sym == "out154") k = DynKind::SurfOut154;
+            else Fail("unknown surface role " + f.sym);
+            launch.dynamicFields.push_back({f.off, k, 0, 0.f});
+            break;
+        }
+        case Code::Mv:
+            launch.dynamicFields.push_back({f.off, f.sym == "x" ? DynKind::MvX : DynKind::MvY, 0,
+                                            float(1.0 / double(f.sym == "x" ? geo.W : geo.H))});
+            break;
+        case Code::Style: {
+            // NVIDIA's runtime sends 1 for automask whatever Auto skin mask is: the switch reaches the model only
+            // through skin and other (-1 when off). Both automask and depthinv are constant across frames.
+            if (f.sym == "automask") { write(f.off, 1u); break; }
+            if (f.sym == "depthinv") { write(f.off, 0u); break; }
+            if (f.sym == "tone") launch.dynamicFields.push_back({f.off, DynKind::StyleTone, 0, 0.f});
+            else if (f.sym == "structure") launch.dynamicFields.push_back({f.off, DynKind::StyleStructure, 0, 0.f});
+            else if (f.sym == "stylecode") launch.dynamicFields.push_back({f.off, DynKind::StyleCode, 0, 0.f});
+            else if (f.sym == "skin") launch.dynamicFields.push_back({f.off, DynKind::StyleSkin, 0, 0.f});
+            else if (f.sym == "other") launch.dynamicFields.push_back({f.off, DynKind::StyleOther, 0, 0.f});
+            else if (f.sym == "intensity") launch.dynamicFields.push_back({f.off, DynKind::StyleIntensity, 0, 0.f});
+            else if (f.sym.rfind("grade", 0) == 0) {
+                const unsigned idx = uint32_t(std::stoul(f.sym.substr(5)));
+                if (idx >= 14) Fail("unknown style field " + f.sym);
+                launch.dynamicFields.push_back({f.off, DynKind::StyleGrade, idx, 0.f});
+            } else Fail("unknown style field " + f.sym);
+            break;
+        }
+        case Code::Seed: launch.dynamicFields.push_back({f.off, DynKind::Seed, 0, 0.f}); break;
+        }
+    }
+    launch.fields.clear();
 }
 struct FrameHandles {
     uint64_t colourTex, motionTex, outputTex, outputSurf;
@@ -459,58 +526,41 @@ struct FrameHandles {
 template<class Settings, class Grades>
 inline void FrameParameters(LaunchFields& l, const Geometry& geo, const Grades& grades, const Settings& s,
                             const FrameHandles& handles, bool resetFrame, bool graded, uint32_t sinceReset) {
-    const auto tex = [&](const std::string& role) -> uint64_t {
-        if (role == "colour") return handles.colourTex;
-        if (role == "history") return resetFrame ? 0 : handles.historyTex;
-        if (role == "motion") return handles.motionTex;
-        if (role == "netout") return handles.netoutTex;
-        if (role == "inputcopy") return handles.inputcopyTex;
-        if (role == "copysrc") return graded ? handles.netoutTex : handles.outputTex;
-        Fail("unknown texture role " + role);
-    };
-    const auto surf = [&](const std::string& role) -> uint64_t {
-        if (role == "output") return handles.outputSurf;
-        if (role == "history") return handles.historySurf;
-        if (role == "netout") return handles.netoutSurf;
-        if (role == "inputcopy") return handles.inputcopySurf;
-        if (role == "out154") return graded ? handles.netoutSurf : handles.outputSurf;
-        Fail("unknown surface role " + role);
-    };
-    const auto style = [&](const std::string& name) -> uint32_t {
-        const auto bits = [](float f) { uint32_t b; memcpy(&b, &f, 4); return b; };
-        if (name == "tone") return bits(s.tone);
-        if (name == "structure") return bits(s.structure);
-        if (name == "stylecode") return bits(float(s.style) / 128.f);
-        if (name == "skin") return bits(s.autoMask ? (s.skin >= 0 ? s.skin : s.structure) : -1.f);
-        if (name == "other") return bits(s.autoMask ? s.structure : -1.f);
-        // NVIDIA's runtime sends 1 here whatever Auto skin mask is (traced with the mask on and off, Skin structure
-        // automatic and 0.5): the switch reaches the model only through skin and other (-1 when off). A 0 here made
-        // the kernel give the model 0 for both, and the edit lost about a third of its strength.
-        if (name == "automask") return 1u;
-        if (name == "depthinv") return 0u;
-        if (name == "intensity") return bits(s.intensity);
-        if (name.rfind("grade", 0) == 0) {
-            const auto& gr = grades.at(std::stoi(name.substr(5)));
-            const float neutral = gr[0], preset = gr[std::min(s.style, 2u)];
-            const float t = std::clamp(s.tone, 0.f, 1.f);
-            return bits(neutral + t * (preset - neutral));
+    if (l.dynamicFields.empty()) return;
+    unsigned char* const block = l.parameters.data();
+    const auto put32 = [&](uint32_t off, uint32_t v) { memcpy(block + off, &v, 4); };
+    const auto putF = [&](uint32_t off, float v) { memcpy(block + off, &v, 4); };
+    const auto put64 = [&](uint32_t off, uint64_t v) { memcpy(block + off, &v, 8); };
+    const unsigned styleIdx = std::min(s.style, 2u);
+    const float toneClamped = std::clamp(s.tone, 0.f, 1.f);
+    for (const DynamicField& f : l.dynamicFields) {
+        switch (f.kind) {
+        case DynKind::TF: putF(f.off, resetFrame ? 0.f : f.value); break;
+        case DynKind::TexColour: put64(f.off, handles.colourTex); break;
+        case DynKind::TexHistory: put64(f.off, resetFrame ? 0ull : handles.historyTex); break;
+        case DynKind::TexMotion: put64(f.off, handles.motionTex); break;
+        case DynKind::TexNetout: put64(f.off, handles.netoutTex); break;
+        case DynKind::TexInputCopy: put64(f.off, handles.inputcopyTex); break;
+        case DynKind::TexCopySrc: put64(f.off, graded ? handles.netoutTex : handles.outputTex); break;
+        case DynKind::SurfOutput: put64(f.off, handles.outputSurf); break;
+        case DynKind::SurfHistory: put64(f.off, handles.historySurf); break;
+        case DynKind::SurfNetout: put64(f.off, handles.netoutSurf); break;
+        case DynKind::SurfInputCopy: put64(f.off, handles.inputcopySurf); break;
+        case DynKind::SurfOut154: put64(f.off, graded ? handles.netoutSurf : handles.outputSurf); break;
+        case DynKind::MvX: putF(f.off, float(double(s.mvScaleX) / double(geo.W))); break;
+        case DynKind::MvY: putF(f.off, float(double(s.mvScaleY) / double(geo.H))); break;
+        case DynKind::StyleTone: putF(f.off, s.tone); break;
+        case DynKind::StyleStructure: putF(f.off, s.structure); break;
+        case DynKind::StyleCode: putF(f.off, float(s.style) / 128.f); break;
+        case DynKind::StyleSkin: putF(f.off, s.autoMask ? (s.skin >= 0 ? s.skin : s.structure) : -1.f); break;
+        case DynKind::StyleOther: putF(f.off, s.autoMask ? s.structure : -1.f); break;
+        case DynKind::StyleIntensity: putF(f.off, s.intensity); break;
+        case DynKind::StyleGrade: {
+            const auto& gr = grades[f.arg];
+            putF(f.off, gr[0] + toneClamped * (gr[styleIdx] - gr[0]));
+            break;
         }
-        Fail("unknown style field " + name);
-    };
-    auto& block = l.parameters;
-    const auto put32 = [&](uint32_t off, uint32_t v) { memcpy(block.data() + off, &v, 4); };
-    const auto putF = [&](uint32_t off, float v) { memcpy(block.data() + off, &v, 4); };
-    const auto put64 = [&](uint32_t off, uint64_t v) { memcpy(block.data() + off, &v, 8); };
-    for (const Field& f : l.fields) {
-        switch (f.code) {
-        case Code::TF: putF(f.off, resetFrame ? 0.f : float(geo.Symbol(f.sym))); break;
-        case Code::TRcp: putF(f.off, resetFrame ? 0.f : float(1.0 / double(geo.Symbol(f.sym)))); break;
-        case Code::Tex: put64(f.off, tex(f.sym)); break;
-        case Code::Surf: put64(f.off, surf(f.sym)); break;
-        case Code::Mv: putF(f.off, f.sym == "x" ? float(double(s.mvScaleX) / double(geo.W)) : float(double(s.mvScaleY) / double(geo.H))); break;
-        case Code::Style: put32(f.off, style(f.sym)); break;
-        case Code::Seed: put32(f.off, resetFrame ? 0u : sinceReset); break;
-        default: Fail("unexpected dynamic launch field");
+        case DynKind::Seed: put32(f.off, resetFrame ? 0u : sinceReset); break;
         }
     }
 }

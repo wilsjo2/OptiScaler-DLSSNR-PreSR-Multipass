@@ -18,6 +18,87 @@ namespace
 {
 std::recursive_mutex nrOwnersMutex;
 std::vector<DlssNr_Dx12*> nrOwners;
+std::atomic<uint32_t> nrOwnerCount { 0 };
+std::atomic<bool> nrFirstSubmissionSeen { false };
+constexpr size_t kTrackedCmdSlots = 64;
+std::array<std::atomic<uintptr_t>, kTrackedCmdSlots> nrTrackedCmds {};
+std::atomic<uint32_t> nrTrackedCmdCount { 0 };
+std::atomic<uint32_t> nrTrackedCmdOverflow { 0 };
+
+bool InsertTrackedCmdPtr(uintptr_t ptr)
+{
+    if (!ptr)
+        return true;
+    size_t freeSlot = kTrackedCmdSlots;
+    for (size_t i = 0; i < kTrackedCmdSlots; ++i)
+    {
+        const auto v = nrTrackedCmds[i].load(std::memory_order_relaxed);
+        if (v == ptr)
+            return true;
+        if (v == 0 && freeSlot == kTrackedCmdSlots)
+            freeSlot = i;
+    }
+    if (freeSlot == kTrackedCmdSlots)
+    {
+        nrTrackedCmdOverflow.fetch_add(1, std::memory_order_release);
+        return false;
+    }
+    nrTrackedCmds[freeSlot].store(ptr, std::memory_order_relaxed);
+    nrTrackedCmdCount.fetch_add(1, std::memory_order_release);
+    return true;
+}
+
+void TrackNrCommandList(ID3D12CommandList* cmd)
+{
+    if (!cmd)
+        return;
+    const auto raw = reinterpret_cast<uintptr_t>(cmd);
+    for (size_t i = 0; i < kTrackedCmdSlots; ++i)
+        if (nrTrackedCmds[i].load(std::memory_order_relaxed) == raw)
+            return;
+    InsertTrackedCmdPtr(raw);
+    ID3D12CommandList* real = nullptr;
+    if (Util::CheckForRealObject(__FUNCTION__, cmd, (IUnknown**) &real) && real && real != cmd)
+        InsertTrackedCmdPtr(reinterpret_cast<uintptr_t>(real));
+}
+
+bool IsNrCommandListTracked(ID3D12CommandList* cmd)
+{
+    if (!cmd)
+        return false;
+    if (nrTrackedCmdOverflow.load(std::memory_order_acquire) != 0)
+        return true;
+    if (nrTrackedCmdCount.load(std::memory_order_acquire) == 0)
+        return false;
+    const auto ptr = reinterpret_cast<uintptr_t>(cmd);
+    for (size_t i = 0; i < kTrackedCmdSlots; ++i)
+        if (nrTrackedCmds[i].load(std::memory_order_relaxed) == ptr)
+            return true;
+    return false;
+}
+
+void UntrackNrCommandList(ID3D12CommandList* rawCmd, ID3D12CommandList* realCmd)
+{
+    const auto raw = reinterpret_cast<uintptr_t>(rawCmd);
+    const auto real = reinterpret_cast<uintptr_t>(realCmd);
+    for (size_t i = 0; i < kTrackedCmdSlots; ++i)
+    {
+        const auto v = nrTrackedCmds[i].load(std::memory_order_relaxed);
+        if (v != 0 && (v == raw || (real != 0 && v == real)))
+        {
+            nrTrackedCmds[i].store(0, std::memory_order_relaxed);
+            nrTrackedCmdCount.fetch_sub(1, std::memory_order_release);
+        }
+    }
+}
+
+void ClearTrackedNrCommandLists()
+{
+    for (auto& slot : nrTrackedCmds)
+        slot.store(0, std::memory_order_relaxed);
+    nrTrackedCmdCount.store(0, std::memory_order_release);
+    nrTrackedCmdOverflow.store(0, std::memory_order_release);
+}
 // Unsubmitted game command lists can reach the device even after their NR owner was abandoned.
 std::set<ID3D12Device*> devicesWithAbandonedRecordings;
 std::atomic_uint nrCaptureOutstanding { 0 };
@@ -63,7 +144,10 @@ DlssNr_Dx12* activeNrOwner = nullptr;
 void ActivateNrOwner(DlssNr_Dx12* owner)
 {
     if (std::find(nrOwners.begin(), nrOwners.end(), owner) == nrOwners.end())
+    {
         nrOwners.push_back(owner);
+        nrOwnerCount.store(static_cast<uint32_t>(nrOwners.size()), std::memory_order_release);
+    }
     activeNrOwner = owner;
 }
 } // namespace
@@ -102,21 +186,27 @@ DlssNr_Dx12::DlssNr_Dx12(std::string InName, ID3D12Device* InDevice)
         return;
     }
 
-    D3D12_RESOURCE_DESC desc = CD3DX12_RESOURCE_DESC::Buffer(sizeof(DlssNrConstants));
+    D3D12_RESOURCE_DESC desc = CD3DX12_RESOURCE_DESC::Buffer(UINT64(DLSSNR_NUM_OF_HEAPS) * kCbStride);
     auto heapProps = CD3DX12_HEAP_PROPERTIES(D3D12_HEAP_TYPE_UPLOAD);
-
-    for (uint32_t i = 0; i < DLSSNR_NUM_OF_HEAPS; ++i)
+    auto result = InDevice->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
+                                                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                                    IID_PPV_ARGS(&_cbRing));
+    if (result != S_OK)
     {
-        auto result = InDevice->CreateCommittedResource(&heapProps, D3D12_HEAP_FLAG_NONE, &desc,
-                                                        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                                        IID_PPV_ARGS(&_constantBuffers[i]));
-
-        if (result != S_OK)
-        {
-            LOG_ERROR("[{0}] CreateCommittedResource error {1:x}", _name, (unsigned int) result);
-            return;
-        }
+        LOG_ERROR("[{0}] CreateCommittedResource (CB ring) error {1:x}", _name, (unsigned int) result);
+        return;
     }
+
+    CD3DX12_RANGE readRange(0, 0);
+    result = _cbRing->Map(0, &readRange, reinterpret_cast<void**>(&_cbRingMapped));
+    if (result != S_OK || !_cbRingMapped)
+    {
+        LOG_ERROR("[{0}] Map (CB ring) error {1:x}", _name, (unsigned int) result);
+        _cbRing->Release();
+        _cbRing = nullptr;
+        return;
+    }
+    _cbRingGpuAddr = _cbRing->GetGPUVirtualAddress();
 
     // Precompiled, with no source fallback. The shader used to be compiled at runtime from a string,
     // which would have meant no shader at all for anyone leaving UsePrecompiledShaders at its
@@ -136,12 +226,38 @@ DlssNr_Dx12::DlssNr_Dx12(std::string InName, ID3D12Device* InDevice)
         LOG_WARN("[{0}] ResidualAcrossRR compute pipeline unavailable", _name);
     }
 
-    _init = InitHeaps(InDevice, _frameHeaps, DLSSNR_NUM_OF_HEAPS);
+    {
+        ScopedSkipHeapCapture skipHeapCapture {};
+        D3D12_DESCRIPTOR_HEAP_DESC heapDesc {};
+        heapDesc.NumDescriptors = DLSSNR_NUM_OF_HEAPS * kDescriptorsPerSlot;
+        heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        if (FAILED(InDevice->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(&_ringHeap))))
+        {
+            LOG_ERROR("[{0}] Failed to create unified descriptor ring heap", _name);
+            return;
+        }
+        _descriptorSize = InDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        _ringCpuStart = _ringHeap->GetCPUDescriptorHandleForHeapStart();
+        _ringGpuStart = _ringHeap->GetGPUDescriptorHandleForHeapStart();
+        for (uint32_t slot = 0; slot < DLSSNR_NUM_OF_HEAPS; ++slot)
+        {
+            D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc {};
+            cbvDesc.BufferLocation = _cbRingGpuAddr + UINT64(slot) * kCbStride;
+            cbvDesc.SizeInBytes = kCbStride;
+            D3D12_CPU_DESCRIPTOR_HANDLE cbvCpu { _ringCpuStart.ptr +
+                                                 SIZE_T(slot * kDescriptorsPerSlot + kSrvCount + kUavCount) *
+                                                     _descriptorSize };
+            InDevice->CreateConstantBufferView(&cbvDesc, cbvCpu);
+        }
+        _init = true;
+    }
     if (_init)
         ResTrack_Dx12::HookLateNrQueue(InDevice); // Observe feature-creation submissions too, before the first Run.
     // Codec-only instances never call Dispatch/ProcessSeam, but still record GPU work.
     std::lock_guard lock(nrOwnersMutex);
     nrOwners.push_back(this);
+    nrOwnerCount.store(static_cast<uint32_t>(nrOwners.size()), std::memory_order_release);
 }
 
 bool DlssNr_Dx12::DispatchPass(ID3D12GraphicsCommandList* InCmdList, const DlssNrConstants& InConstants,
@@ -175,8 +291,12 @@ bool DlssNr_Dx12::DispatchCompute(ID3D12GraphicsCommandList* InCmdList, const Dl
                                   ID3D12Resource* InOriginal, ID3D12Resource* InMotion, ID3D12Resource* InPrevEdit,
                                   ID3D12Resource* OutTarget, ID3D12Resource* OutKeep, uint32_t* immutableSlot)
 {
-    _state->lifetime.Record(InCmdList);
-    if (!_init || !pipeline || !InCmdList || !_device || !InSource || !OutTarget)
+    if (InCmdList != _state->activeRunCmdList)
+    {
+        TrackNrCommandList(InCmdList);
+        _state->lifetime.Record(InCmdList);
+    }
+    if (!_init || !pipeline || !InCmdList || !_device || !InSource || !OutTarget || !_ringHeap || !_cbRingMapped)
         return false;
 
     const bool reuse = immutableSlot && *immutableSlot != UINT32_MAX;
@@ -184,10 +304,9 @@ bool DlssNr_Dx12::DispatchCompute(ID3D12GraphicsCommandList* InCmdList, const Dl
     if (!reuse)
         _heapIndex = (_heapIndex + 1) % DLSSNR_NUM_OF_HEAPS;
 
-    FrameDescriptorHeap& currentHeap = _frameHeaps[slot];
+    const SIZE_T slotBaseOffset = SIZE_T(slot) * kDescriptorsPerSlot * _descriptorSize;
     if (!reuse)
     {
-
         // Every slot in the table gets a view, whether the mode reads it or not. An unbound descriptor is
         // not an empty read; it is a read from nothing, and the source stands in wherever a mode has
         // nothing of its own to put there.
@@ -203,7 +322,8 @@ bool DlssNr_Dx12::DispatchCompute(ID3D12GraphicsCommandList* InCmdList, const Dl
         {
             // Copied depth guides already use an SRV format; the upstream translator maps it back to a DSV.
             const bool translate = srvs[i]->GetDesc().Format != DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
-            CreateShaderResourceView(_device, srvs[i], currentHeap.GetSrvCPU(i), DXGI_FORMAT_UNKNOWN, translate);
+            D3D12_CPU_DESCRIPTOR_HANDLE cpu { _ringCpuStart.ptr + slotBaseOffset + SIZE_T(i) * _descriptorSize };
+            CreateShaderResourceView(_device, srvs[i], cpu, DXGI_FORMAT_UNKNOWN, translate);
         }
 
         ID3D12Resource* const uavs[kUavCount] = {
@@ -212,23 +332,26 @@ bool DlssNr_Dx12::DispatchCompute(ID3D12GraphicsCommandList* InCmdList, const Dl
         };
 
         for (uint32_t i = 0; i < kUavCount; ++i)
-            CreateUnorderedAccessView(_device, uavs[i], currentHeap.GetUavCPU(i), 0);
-
-        if (!CreateConstantsBuffer(_device, _constantBuffers[slot], InConstants, currentHeap.GetCbvCPU(0)))
         {
-            LOG_ERROR("[{0}] Failed to create a constants buffer", _name);
-            return false;
+            D3D12_CPU_DESCRIPTOR_HANDLE cpu { _ringCpuStart.ptr + slotBaseOffset +
+                                              SIZE_T(kSrvCount + i) * _descriptorSize };
+            CreateUnorderedAccessView(_device, uavs[i], cpu, 0);
         }
+
+        // CBVs for all ring slots were created once at initialization; just copy constants into the mapped ring.
+        std::memcpy(_cbRingMapped + SIZE_T(slot) * kCbStride, &InConstants, sizeof(InConstants));
 
         if (immutableSlot)
             *immutableSlot = slot;
     }
 
-    ID3D12DescriptorHeap* heaps[] = { currentHeap.GetHeapCSU() };
+    ID3D12DescriptorHeap* heaps[] = { _ringHeap };
     InCmdList->SetDescriptorHeaps(_countof(heaps), heaps);
     InCmdList->SetComputeRootSignature(_rootSignature);
     InCmdList->SetPipelineState(pipeline);
-    InCmdList->SetComputeRootDescriptorTable(0, currentHeap.GetTableGPUStart());
+    D3D12_GPU_DESCRIPTOR_HANDLE tableGpu { _ringGpuStart.ptr +
+                                           UINT64(slot) * kDescriptorsPerSlot * _descriptorSize };
+    InCmdList->SetComputeRootDescriptorTable(0, tableGpu);
 
     // Sized from the constants rather than from a resource, because the pass that shrinks the proxy
     // writes fewer pixels than its source has.
@@ -303,13 +426,17 @@ DlssNr_Dx12::~DlssNr_Dx12()
     if (::State::Instance().isShuttingDown)
     {
         _state.release();
-        for (auto& heap : _frameHeaps)
-            heap.Abandon();
+        _ringHeap = nullptr;
+        _cbRing = nullptr;
+        _cbRingMapped = nullptr;
         GpuTime.release();
         return;
     }
     std::lock_guard lock(nrOwnersMutex);
     std::erase(nrOwners, this);
+    nrOwnerCount.store(static_cast<uint32_t>(nrOwners.size()), std::memory_order_release);
+    if (nrOwners.empty())
+        ClearTrackedNrCommandLists();
     if (activeNrOwner == this)
         activeNrOwner = nullptr;
     DlssNr::ClearStatus(this);
@@ -319,8 +446,9 @@ DlssNr_Dx12::~DlssNr_Dx12()
         devicesWithAbandonedRecordings.insert(_device);
         LOG_WARN("DLSS-NR: abandoning GPU ownership with unresolved command recordings at teardown");
         _state.release();
-        for (auto& heap : _frameHeaps)
-            heap.Abandon();
+        _ringHeap = nullptr;
+        _cbRing = nullptr;
+        _cbRingMapped = nullptr;
         _rootSignature = nullptr;
         _pipelineState = nullptr;
         _constantBuffer = nullptr;
@@ -339,22 +467,19 @@ DlssNr_Dx12::~DlssNr_Dx12()
     _state.reset();
     if (lastOwner && !devicesWithAbandonedRecordings.contains(_device))
         DlssNr::Nvfp4::Release(_device);
-    for (auto& heap : _frameHeaps)
-        heap.ReleaseHeaps();
+    if (_cbRing && _cbRingMapped)
+    {
+        _cbRing->Unmap(0, nullptr);
+        _cbRingMapped = nullptr;
+    }
+    DeferredRelease::Release(_ringHeap);
+    DeferredRelease::Release(_cbRing);
     if (_finishedColorPipelineState)
         _finishedColorPipelineState->Release();
     if (_rawResidualPipelineState)
         _rawResidualPipelineState->Release();
     if (_reapplyPipelineState)
         _reapplyPipelineState->Release();
-    for (auto& buffer : _constantBuffers)
-    {
-        if (buffer != nullptr)
-        {
-            buffer->Release();
-            buffer = nullptr;
-        }
-    }
 
     if (_residualPipelineState != nullptr)
     {
@@ -400,6 +525,7 @@ DlssNr_Dx12::DenoiseFirstHandoff DlssNr_Dx12::DenoiseFirstBefore(ID3D12GraphicsC
 {
     std::lock_guard ownersLock(nrOwnersMutex);
     ActivateNrOwner(this);
+    TrackNrCommandList(cmd);
     std::lock_guard stateLock(_state->mutex);
     _state->ConsumeControls();
     struct Publish
@@ -416,6 +542,7 @@ void DlssNr_Dx12::DenoiseFirstAfter(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Pa
                                     bool upscaled)
 {
     std::lock_guard ownersLock(nrOwnersMutex);
+    TrackNrCommandList(cmd);
     std::lock_guard stateLock(_state->mutex);
     _state->denoiseFirst.After(cmd, params, output, upscaled);
 }
@@ -519,6 +646,7 @@ bool DlssNr_Dx12::CreateBufferResource(ID3D12Device* device, ID3D12Resource* sou
 void DlssNr_Dx12::SetBufferState(ID3D12GraphicsCommandList* cmdList, D3D12_RESOURCE_STATES state)
 {
     std::lock_guard ownersLock(nrOwnersMutex);
+    TrackNrCommandList(cmdList);
     std::lock_guard stateLock(_state->mutex);
     _state->lifetime.Record(cmdList);
     Shader_Dx12::SetBufferState(cmdList, state, _state->buffer, &_state->bufferState);
@@ -541,6 +669,7 @@ bool DlssNr_Dx12::DispatchConfigured(ID3D12GraphicsCommandList* cmd, ID3D12Resou
     std::lock_guard ownersLock(nrOwnersMutex);
     if (!profile)
         ActivateNrOwner(this);
+    TrackNrCommandList(cmd);
     std::lock_guard stateLock(_state->mutex);
     const auto* previous = _state->passConfig;
     _state->passConfig = profile;
@@ -572,14 +701,9 @@ bool DlssNr_Dx12::DispatchConfigured(ID3D12GraphicsCommandList* cmd, ID3D12Resou
         const auto source = colour->GetDesc(), target = output->GetDesc();
         if (source.Width != target.Width || source.Height != target.Height || source.Format != target.Format)
             return false;
-        _state->Barrier(cmd, colour, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
-        _state->Barrier(cmd, output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
-        DlssNr::CopyActiveColor(cmd, output, colour, { (unsigned) target.Width, target.Height });
-        _state->Barrier(cmd, colour, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        _state->Barrier(cmd, output, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
     const auto before = _state->nr.successfulDispatches;
-    _state->Run(cmd, output, depth, motion, output, info, queue);
+    _state->Run(cmd, colour, depth, motion, output, info, queue);
     return _state->nr.successfulDispatches != before;
 }
 
@@ -587,6 +711,7 @@ void DlssNr_Dx12::BeginInputHold(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Param
                                  const D3D12_RESOURCE_STATES* inputStates)
 {
     std::lock_guard ownersLock(nrOwnersMutex);
+    TrackNrCommandList(cmd);
     std::lock_guard lock(_state->mutex);
     _state->BeginInputHold(cmd, params, inputStates);
 }
@@ -603,6 +728,7 @@ bool DlssNr_Dx12::ProcessSeam(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Paramete
 {
     std::lock_guard ownersLock(nrOwnersMutex);
     ActivateNrOwner(this);
+    TrackNrCommandList(cmd);
     std::lock_guard stateLock(_state->mutex);
     _state->ConsumeControls();
     _state->featureFlags = featureFlags;
@@ -641,24 +767,52 @@ bool DlssNr_Dx12::ProcessSeam(ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Paramete
 void DlssNr_Dx12::DiagnosePipeline(unsigned stage, ID3D12GraphicsCommandList* cmd, NVSDK_NGX_Parameter* params,
                                    ID3D12Resource* color, uint32_t flags, bool rr, bool success, bool last)
 {
+    const bool active = _state->pipelineCaptureActive.load(std::memory_order_acquire);
+    if (stage != 0 && !active)
+        return;
+
+    const char* triggeredLabel = nullptr;
+    if (stage == 0)
+    {
+        static std::atomic<uint64_t> lastHotkeyPollMs { 0 };
+        static std::atomic<bool> previousGameplay { false }, previousPhoto { false };
+        const uint64_t now = GetTickCount64();
+        const uint64_t prev = lastHotkeyPollMs.load(std::memory_order_relaxed);
+        if (now - prev >= 100 && lastHotkeyPollMs.compare_exchange_strong(
+                                     const_cast<uint64_t&>(prev), now, std::memory_order_relaxed))
+        {
+            const bool f8 = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+            const bool f9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
+            bool gameplay = false, photo = false;
+            if ((f8 || f9) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0)
+            {
+                DWORD foregroundProcess = 0;
+                GetWindowThreadProcessId(GetForegroundWindow(), &foregroundProcess);
+                if (foregroundProcess == GetCurrentProcessId())
+                {
+                    gameplay = f8;
+                    photo = f9;
+                }
+            }
+            const bool prevG = previousGameplay.exchange(gameplay, std::memory_order_relaxed);
+            const bool prevP = previousPhoto.exchange(photo, std::memory_order_relaxed);
+            if (gameplay && !prevG)
+                triggeredLabel = "gameplay";
+            else if (photo && !prevP)
+                triggeredLabel = "photomode";
+        }
+        if (!triggeredLabel && !active)
+            return;
+    }
+
     std::lock_guard ownersLock(nrOwnersMutex);
     std::lock_guard stateLock(_state->mutex);
     auto& state = *_state;
     if (stage == 0)
     {
         state.lifetime.Collect();
-        static bool previousGameplay = false, previousPhoto = false;
         static unsigned runs = 0;
-        DWORD foregroundProcess = 0;
-        GetWindowThreadProcessId(GetForegroundWindow(), &foregroundProcess);
-        const bool control = foregroundProcess == GetCurrentProcessId() && (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-        const bool gameplay = control && (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
-        const bool photo = control && (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
-        const char* label = gameplay && !previousGameplay ? "gameplay"
-                            : photo && !previousPhoto     ? "photomode"
-                                                          : nullptr;
-        previousGameplay = gameplay;
-        previousPhoto = photo;
+        const char* label = triggeredLabel;
         if (label && !state.pipelineCaptureRemaining && !nrCaptureOutstanding)
         {
             if (runs >= 8)
@@ -673,6 +827,7 @@ void DlssNr_Dx12::DiagnosePipeline(unsigned stage, ID3D12GraphicsCommandList* cm
                               time.wDay, time.wHour, time.wMinute, time.wSecond, time.wMilliseconds, label, runs);
                 state.pipelineCaptureDirectory = Util::DllPath().parent_path() / "nr-pipeline-captures" / folder;
                 state.pipelineCaptureRemaining = 4;
+                state.pipelineCaptureActive.store(true, std::memory_order_release);
                 LOG_INFO("NR pipeline capture armed: {} (four frames)", state.pipelineCaptureDirectory.string());
             }
         }
@@ -682,6 +837,7 @@ void DlssNr_Dx12::DiagnosePipeline(unsigned stage, ID3D12GraphicsCommandList* cm
         if (!job->Init(_device))
         {
             state.pipelineCaptureRemaining = 0;
+            state.pipelineCaptureActive.store(false, std::memory_order_release);
             LOG_ERROR("NR pipeline capture allocation failed");
             return;
         }
@@ -739,6 +895,7 @@ void DlssNr_Dx12::DiagnosePipeline(unsigned stage, ID3D12GraphicsCommandList* cm
         }
         state.pipelineCapture = job.release();
         ++nrCaptureOutstanding;
+        TrackNrCommandList(cmd);
         state.lifetime.Record(cmd);
         const auto inputs = DlssNr::ResolveInputStates_Dx12(false);
         state.pipelineCapture->Copy(cmd, _device, "before_nr", color, inputs.color);
@@ -780,6 +937,8 @@ void DlssNr_Dx12::DiagnosePipeline(unsigned stage, ID3D12GraphicsCommandList* cm
     job->End(cmd);
     state.pipelineCapture = nullptr;
     --state.pipelineCaptureRemaining;
+    if (!state.pipelineCaptureRemaining)
+        state.pipelineCaptureActive.store(false, std::memory_order_release);
     state.lifetime.Retire(
         [job]
         {
@@ -822,18 +981,41 @@ void FinishedPictureResetCommandList(ID3D12CommandList* cmd)
 {
     if (::State::Instance().isShuttingDown)
         return;
+    if (nrOwnerCount.load(std::memory_order_acquire) == 0 || !IsNrCommandListTracked(cmd))
+        return;
     std::lock_guard lock(nrOwnersMutex);
     NrNotificationScope notification;
+    DlssNr::Detail::ScopedResetBatch batch(cmd);
     const auto owners = nrOwners;
     for (auto* owner : owners)
         owner->ResetFinishedCommands(cmd);
+    UntrackNrCommandList(cmd, DlssNr::Detail::ActiveResetBatchIdentity());
 }
 void FinishedPictureSubmitted(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists)
 {
     if (::State::Instance().isShuttingDown)
         return;
+    if (nrOwnerCount.load(std::memory_order_acquire) == 0)
+        return;
+    if (!nrFirstSubmissionSeen.load(std::memory_order_acquire))
+    {
+        DlssNr::Detail::MarkSubmissionsSeen();
+        nrFirstSubmissionSeen.store(true, std::memory_order_release);
+    }
+    bool anyTracked = false;
+    for (UINT i = 0; i < count; ++i)
+    {
+        if (IsNrCommandListTracked(lists[i]))
+        {
+            anyTracked = true;
+            break;
+        }
+    }
+    if (!anyTracked)
+        return;
     std::lock_guard lock(nrOwnersMutex);
     NrNotificationScope notification;
+    DlssNr::Detail::ScopedSubmitBatch batch(queue, count, lists);
     const auto owners = nrOwners;
     for (auto* owner : owners)
         owner->SubmitFinishedCommands(queue, count, lists);

@@ -8,13 +8,17 @@ class DlssNrGpuTime
     struct Sample
     {
         Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+        Microsoft::WRL::ComPtr<ID3D12Fence> waitFence;
         ID3D12CommandList* commands = nullptr; // identity only
-        UINT64 value = 0, frequency = 0, sequence = 0;
+        UINT64 value = 0, waitValue = 0, frequency = 0, sequence = 0;
         bool occupied = false, ended = false, submitted = false;
     };
     static constexpr unsigned Count = 8;
     Microsoft::WRL::ComPtr<ID3D12QueryHeap> queries;
     Resource readback;
+    const UINT64* mapped = nullptr;
+    ID3D12CommandQueue* cachedQueue = nullptr;
+    UINT64 cachedFrequency = 0;
     std::array<Sample, Count> samples;
     int recording = -1;
     UINT64 sequence = 0, lastSequence = 0;
@@ -22,27 +26,24 @@ class DlssNrGpuTime
 
     void Collect()
     {
+        if (!mapped)
+            return;
         for (unsigned i = 0; i < Count; ++i)
         {
             auto& s = samples[i];
             if (!s.occupied || !s.submitted)
                 continue;
-            const auto completed = s.fence->GetCompletedValue();
-            if (completed == UINT64_MAX || completed < s.value)
+            auto* fence = s.waitFence ? s.waitFence.Get() : s.fence.Get();
+            const auto completed = fence->GetCompletedValue();
+            if (completed == UINT64_MAX || completed < s.waitValue)
                 continue;
-            UINT64* data = nullptr;
-            D3D12_RANGE range { i * 2 * sizeof(UINT64), (i * 2 + 2) * sizeof(UINT64) };
-            if (SUCCEEDED(readback->Map(0, &range, (void**) &data)))
+            const auto begin = mapped[i * 2], end = mapped[i * 2 + 1];
+            if (s.sequence > lastSequence && s.frequency && begin && end >= begin)
             {
-                const auto begin = data[i * 2], end = data[i * 2 + 1];
-                if (s.sequence > lastSequence && s.frequency && begin && end >= begin)
-                {
-                    last = double(end - begin) * 1000.0 / double(s.frequency);
-                    lastSequence = s.sequence;
-                }
-                D3D12_RANGE written { 0, 0 };
-                readback->Unmap(0, &written);
+                last = double(end - begin) * 1000.0 / double(s.frequency);
+                lastSequence = s.sequence;
             }
+            s.waitFence.Reset();
             s.occupied = false;
         }
     }
@@ -58,18 +59,38 @@ class DlssNrGpuTime
         if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST,
                                                    nullptr, IID_PPV_ARGS(&readback))))
             return;
+        void* ptr = nullptr;
+        if (FAILED(readback->Map(0, nullptr, &ptr)))
+        {
+            readback.Reset();
+            return;
+        }
+        mapped = static_cast<const UINT64*>(ptr);
         for (auto& s : samples)
             if (FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&s.fence))))
             {
+                D3D12_RANGE written { 0, 0 };
+                readback->Unmap(0, &written);
+                mapped = nullptr;
                 readback.Reset();
                 return;
             }
     }
 
+    ~DlssNrGpuTime()
+    {
+        if (readback && mapped)
+        {
+            D3D12_RANGE written { 0, 0 };
+            readback->Unmap(0, &written);
+            mapped = nullptr;
+        }
+    }
+
     void Start(ID3D12GraphicsCommandList* cmd)
     {
         recording = -1;
-        if (!readback)
+        if (!readback || !mapped)
             return;
         Collect();
         for (unsigned i = 0; i < Count; ++i)
@@ -103,7 +124,8 @@ class DlssNrGpuTime
         recording = -1;
     }
 
-    void Submitted(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists)
+    void Submitted(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists,
+                   ID3D12Fence* sharedFence = nullptr, UINT64 sharedValue = 0)
     {
         for (auto& s : samples)
         {
@@ -112,13 +134,36 @@ class DlssNrGpuTime
             for (UINT i = 0; i < count; ++i)
                 if (lists[i] == s.commands)
                 {
-                    if (FAILED(queue->GetTimestampFrequency(&s.frequency)))
-                        s.frequency = 0;
+                    if (queue != cachedQueue || cachedFrequency == 0)
+                    {
+                        UINT64 freq = 0;
+                        if (SUCCEEDED(queue->GetTimestampFrequency(&freq)) && freq != 0)
+                        {
+                            cachedQueue = queue;
+                            cachedFrequency = freq;
+                        }
+                        else
+                        {
+                            cachedQueue = nullptr;
+                            cachedFrequency = 0;
+                        }
+                    }
+                    s.frequency = cachedFrequency;
                     // Executed after the real ExecuteCommandLists: protects query readback AND reuse.
                     // A failed signal must quarantine an executed slot, not make it look discarded.
                     s.submitted = true;
-                    if (FAILED(queue->Signal(s.fence.Get(), s.value)))
-                        s.frequency = 0;
+                    if (sharedFence != nullptr)
+                    {
+                        s.waitFence = sharedFence;
+                        s.waitValue = sharedValue;
+                    }
+                    else
+                    {
+                        s.waitFence = s.fence;
+                        s.waitValue = s.value;
+                        if (FAILED(queue->Signal(s.fence.Get(), s.value)))
+                            s.frequency = 0;
+                    }
                     break;
                 }
         }

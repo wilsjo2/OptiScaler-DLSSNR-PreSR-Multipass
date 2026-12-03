@@ -61,8 +61,12 @@ std::wstring Wide(const std::string& value) {
     return result;
 }
 double ClockMs() {
-    LARGE_INTEGER now, frequency; QueryPerformanceCounter(&now); QueryPerformanceFrequency(&frequency);
-    return 1000.0 * now.QuadPart / frequency.QuadPart;
+    static const double msPerTick = [] {
+        LARGE_INTEGER frequency{}; QueryPerformanceFrequency(&frequency);
+        return 1000.0 / frequency.QuadPart;
+    }();
+    LARGE_INTEGER now{}; QueryPerformanceCounter(&now);
+    return now.QuadPart * msPerTick;
 }
 std::filesystem::path ExecutableDirectory() {
     wchar_t executable[32768]{};

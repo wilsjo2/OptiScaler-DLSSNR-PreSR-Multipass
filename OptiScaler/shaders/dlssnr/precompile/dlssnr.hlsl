@@ -46,6 +46,13 @@ cbuffer Params : register(b0)
     uint gHistoryRejectionUnused;
 };
 
+// gPassthrough is a bit field. Bit 0: the frame is already display-referred, so nothing is sRGB
+// encoded on the way in or decoded on the way out. Bit 1: the encode skips its gKeep copy because
+// the caller binds the immutable colour itself as the resolve's gOriginal (the resolve clamps it
+// exactly as the copy would have been clamped). Callers that pass 0/1 behave exactly as before.
+bool NrPassthrough() { return (gPassthrough & 1u) != 0; }
+bool NrSkipKeep() { return (gPassthrough & 2u) != 0; }
+
 // Hue-preserving gamut compression toward the D65 neutral axis.
 // Adapted from clshortfuse/RenoDX (https://github.com/clshortfuse/renodx).
 // See Licenses/RenoDX_ATTRIBUTION.txt.
@@ -130,17 +137,38 @@ float GamutCompressionScale(float3 color, float3 adaptiveStateLms)
     return saturate(SanitizeFinite(scale, 1.0));
 }
 
+// Precomputed LMSToBT709(BT709ToLMS(0.18)) normalised to unit BT.709 luminance.
+static const float3 kD65NeutralUnit = float3(0.999999583, 1.000000119, 0.999999642);
+
 float3 ClampAp1(float3 color)
 {
-    const float3 adaptiveStateLms = BT709ToLMS(float3(0.18, 0.18, 0.18));
-    const float scale = GamutCompressionScale(color, adaptiveStateLms);
+    // No channel below zero: GamutCompressionScale would return exactly 1 (NaN fails this test and
+    // takes the full path, which sanitises it the same way as before).
+    if (all(color >= 0.0))
+        return color;
+
+    const float3 sanitized = SanitizeFinite3(color, float3(0.0, 0.0, 0.0));
+    const float y = dot(sanitized, float3(0.2126, 0.7152, 0.0722));
+    if (!(y > 1e-8))
+        return color;
+
+    const float3 neutral = kD65NeutralUnit * y;
+    float scale = 1.0;
+
+    if (sanitized.r < 0.0 && neutral.r > sanitized.r)
+        scale = min(scale, SafeDivide(neutral.r, neutral.r - sanitized.r, 1.0));
+
+    if (sanitized.g < 0.0 && neutral.g > sanitized.g)
+        scale = min(scale, SafeDivide(neutral.g, neutral.g - sanitized.g, 1.0));
+
+    if (sanitized.b < 0.0 && neutral.b > sanitized.b)
+        scale = min(scale, SafeDivide(neutral.b, neutral.b - sanitized.b, 1.0));
+
+    scale = saturate(SanitizeFinite(scale, 1.0));
 
     // Nothing was out of gamut. Leave the colour exactly as it arrived.
     if (scale >= 1.0)
         return color;
-
-    const float y = dot(color, float3(0.2126, 0.7152, 0.0722));
-    const float3 neutral = D65NeutralBT709(adaptiveStateLms, y);
 
     return SanitizeFinite3(neutral + (color - neutral) * scale, max(neutral, 0.0));
 }
@@ -188,6 +216,25 @@ float3 HueOkLab(float3 incorrect, float3 correct)
     const float correctChroma = length(correctLab.yz);
 
     // Normalize hue direction before scaling; near-grey chroma must not amplify numerical noise.
+    const float2 hueDirection = correctChroma > 1e-5 ? correctLab.yz / correctChroma : float2(0.0, 0.0);
+
+    incorrectLab.yz = hueDirection * incorrectChroma;
+
+    return ClampAp1(FromOkLab(incorrectLab));
+}
+
+// HueOkLab(correct * scale, correct) without the second OkLab conversion. Both OkLab steps before the
+// cube root are linear and the signed cube root is multiplicative, so ToOkLab(correct * scale) is
+// exactly CbrtSigned(scale) * ToOkLab(correct); the chroma of the scaled colour is |cbrt(scale)| times
+// the chroma of the unscaled one. The near-grey rule still keys off the unscaled chroma, as above.
+float3 HueOkLabScaled(float3 correct, float scale)
+{
+    const float3 correctLab = ToOkLab(correct);
+    const float cubeRoot = CbrtSigned(scale.xxx).x;
+    float3 incorrectLab = correctLab * cubeRoot;
+    const float correctChroma = length(correctLab.yz);
+    const float incorrectChroma = correctChroma * abs(cubeRoot);
+
     const float2 hueDirection = correctChroma > 1e-5 ? correctLab.yz / correctChroma : float2(0.0, 0.0);
 
     incorrectLab.yz = hueDirection * incorrectChroma;
@@ -286,7 +333,7 @@ float3 EditAt(float2 uvq)
     float3 p = gSource.SampleLevel(gLinear, uvq, 0).rgb;
     float3 m = gModel.SampleLevel(gLinear, uvq, 0).rgb;
 
-    if (gPassthrough == 0)
+    if (!NrPassthrough())
     {
         p = SrgbToLinear(p);
         m = SrgbToLinear(m);
@@ -299,7 +346,7 @@ float3 EditAt(float2 uvq)
 // Soft-knee proxy shared by encoding and matched-residual reconstruction.
 float3 SoftKnee(float3 display)
 {
-    if (gPassthrough != 0)
+    if (NrPassthrough())
         return display;
 
     float displayLuma = dot(display, kLuma);
@@ -425,7 +472,7 @@ float3 HybridDecode(float3 y)
 // hhkbble's, from the multi-pass PR against this fork.
 float3 CubeScaleResidual(float3 P, float3 T)
 {
-    if (gPassthrough != 0)
+    if (NrPassthrough())
         return T;
 
     float3 d = T - P;
@@ -620,7 +667,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
     {
         float3 source = gSource.Load(int3(id.xy, 0)).rgb;
         float3 answer = gModel.Load(int3(id.xy, 0)).rgb;
-        if (gPassthrough == 0) { source = SrgbToLinear(source); answer = SrgbToLinear(answer); }
+        if (!NrPassthrough()) { source = SrgbToLinear(source); answer = SrgbToLinear(answer); }
         float3 d = SanitizeFinite3(answer - source, 0.0);
         gTarget[id.xy] = float4(0.5 + 0.5 * d / (1.0 / 64.0 + abs(d)), 1.0);
         return;
@@ -725,13 +772,16 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
         float4 source = gSource.Load(int3(id.xy, 0));
         float3 frame = max(source.rgb, float3(0.0, 0.0, 0.0));
 
-        // Kept so the resolve has the frame as it was, rather than having to reconstruct it.
-        gKeep[id.xy] = float4(frame, source.a);
+        // Kept so the resolve has the frame as it was, rather than having to reconstruct it. Skipped
+        // when the caller binds the immutable colour as gOriginal instead; the resolve applies the
+        // same clamp to what it reads, so both routes are bit-identical.
+        if (!NrSkipKeep())
+            gKeep[id.xy] = float4(frame, source.a);
 
         // Some games hand DLSS a frame that has already been through their tonemapper. The game says
         // which in its own DLSS creation flags, and converting one that needs no conversion is pure
         // damage, so it goes through untouched.
-        if (gPassthrough != 0)
+        if (NrPassthrough())
         {
             gTarget[id.xy] = float4(frame, source.a);
             return;
@@ -806,20 +856,65 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
         onDivider = abs(uv.x - gCompareSplit) < (1.0 / max(gWidth, 1u));
     }
 
+    float4 originalSample = gCompareMode == 1 ? gOriginal.SampleLevel(gLinear, cmpUv, 0)
+                                              : gOriginal.Load(int3(id.xy, 0));
+
+    // The encode's gKeep copy is max(colour, 0) with the frame's alpha. Applying that clamp here lets
+    // a caller bind the immutable colour directly as gOriginal (skip-keep) and get the same result;
+    // on a gKeep input it changes nothing.
+    originalSample.rgb = max(originalSample.rgb, 0.0);
+
+    // Apply the model. Off outputs the frame as the upscaler produced it (clean) while the pass keeps
+    // running -- so with Hold frame you can freeze a frame and toggle this to A/B the same frozen frame
+    // with and without Neural Rendering. In passthrough the frame is already display-referred.
+    // Nothing below is needed for it, so it leaves before the model is read.
+    if (gApplyModel == 0)
+    {
+        gTarget[id.xy] = originalSample;
+        return;
+    }
+
+    // Pixels whose final value the comparison overlays decide on their own: the divider, the
+    // letterbox and the untouched side. They used to run the whole composition only to discard it.
+    // Debug views 1-3 return their own picture before any overlay, so they are left to do so.
+    if (gDebugView < 1 || gDebugView > 3)
+    {
+        // A hairline so the two sides are never mistaken for one picture.
+        if (onDivider)
+        {
+            const float white = WhitePoint();
+            gTarget[id.xy] = float4(white, white, white, originalSample.a);
+            return;
+        }
+
+        // The letterbox. The sampler clamps rather than wrapping, so without this the bars would be
+        // the frame's edge row smeared down the screen.
+        if (outsideFrame)
+        {
+            gTarget[id.xy] = float4(0.0, 0.0, 0.0, originalSample.a);
+            return;
+        }
+
+        // The side being shown untouched takes the frame as it arrived, past every step below.
+        if (showOriginal)
+        {
+            gTarget[id.xy] = originalSample;
+            return;
+        }
+    }
+
     // Sampled rather than loaded: when the model ran at a reduced resolution these are smaller than the
     // frame, and its edit is enlarged here while the frame underneath stays untouched.
     float4 proxySample = gSource.SampleLevel(gLinear, cmpUv, 0);
     float4 modelSample = gModel.SampleLevel(gLinear, cmpUv, 0);
 
     // Nothing was encoded on the way in, so nothing is decoded here either.
-    float3 proxy = gPassthrough != 0 ? proxySample.rgb : SrgbToLinear(proxySample.rgb);
-    float3 model = gPassthrough != 0 ? modelSample.rgb : SrgbToLinear(modelSample.rgb);
+    float3 proxy = NrPassthrough() ? proxySample.rgb : SrgbToLinear(proxySample.rgb);
+    float3 model = NrPassthrough() ? modelSample.rgb : SrgbToLinear(modelSample.rgb);
 
     // The model's own answer, kept before the matched-residual block below can rewrite `model`, so the
     // replace decode uses what the model returned rather than the residual reconstruction.
     float3 modelDirect = model;
-    float4 originalSample = gCompareMode == 1 ? gOriginal.SampleLevel(gLinear, cmpUv, 0)
-                                              : gOriginal.Load(int3(id.xy, 0));
 
     // All three pictures have to share a scale before their luminances can be compared. The proxy and
     // the model come back from an sRGB decode, so they sit in 0..1 where 1 is the white point; the
@@ -828,20 +923,11 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
     // the shadow branch never fires, every pixel takes the highlight branch, and the clamp flattens
     // the result to a near-constant scale. Colour still moves, because that comes from the model's
     // own hue, which is what makes the failure so confusing to look at.
-    const float normScale = gPassthrough != 0 ? 1.0 : WhitePoint();
+    const float normScale = NrPassthrough() ? 1.0 : WhitePoint();
     float3 original = originalSample.rgb / normScale;
 
     float originalLuma = dot(original, kLuma);
     float proxyLuma = dot(proxy, kLuma);
-
-    // Apply the model. Off outputs the frame as the upscaler produced it (clean) while the pass keeps
-    // running -- so with Hold frame you can freeze a frame and toggle this to A/B the same frozen frame
-    // with and without Neural Rendering. In passthrough the frame is already display-referred.
-    if (gApplyModel == 0)
-    {
-        gTarget[id.xy] = float4(max(originalSample.rgb, 0.0), originalSample.a);
-        return;
-    }
 
     if (gDebugView == 1)
     {
@@ -861,7 +947,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
     if ((gTransfer == 3 || gTransfer == 4 || gTransfer == 5) &&
         (proxyW < gWidth || proxyH < gHeight))
     {
-        proxy = gPassthrough != 0 ? saturate(original)
+        proxy = NrPassthrough() ? saturate(original)
                 : (gReversibleMode == 0 ? saturate(SoftKnee(original))
                    : gReversibleMode >= 3 ? HybridEncode(original) : NeutwoEncode(original));
         model = gTransfer == 5 ? NrEdgeAwareModel(proxy, cmpUv)
@@ -897,7 +983,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
     {
         // Match the encode's curve, passthrough and saturation before cube-scaling the residual.
         // An out-of-range reconstructed proxy would collapse the residual scale to zero.
-        float3 fullProxy = gPassthrough != 0
+        float3 fullProxy = NrPassthrough()
                                ? saturate(original)
                                : (gReversibleMode == 0   ? saturate(SoftKnee(original))
                                   : gReversibleMode >= 3 ? HybridEncode(original)
@@ -911,69 +997,82 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
         if (gTransfer == 2) modelDirect = model;
     }
 
-    // Rescale the model answer to the original luminance and restore headroom lost by the proxy.
-    float modelLuma = dot(model, kLuma);
-    float3 upgraded;
+    // A common luminance floor suppresses unstable ratios in near-black pixels.
+    const float kRatioFloor = 1.0 / 512.0;
+    float3 result;
 
-    if (modelLuma <= 1e-5)
+    // Replace modes decode the model answer directly; passthrough colour needs no inverse transform.
+    // Skip the composed OkLab/luma-transfer block when its result would be overwritten.
+    if (gReversibleMode == 2)
     {
-        // The model can return an empty frame for an input it cannot read. Rescaling that collapses
-        // the picture to black, so the frame is handed back untouched instead.
-        upgraded = original;
+        result = NrPassthrough() ? modelDirect : NeutwoDecode(modelDirect);
+    }
+    else if (gReversibleMode == 4)
+    {
+        result = NrPassthrough() ? modelDirect : HybridDecode(modelDirect);
     }
     else
     {
-        float ratio;
+        // Rescale the model answer to the original luminance and restore headroom lost by the proxy.
+        float modelLuma = dot(model, kLuma);
+        float3 upgraded;
 
-        if (originalLuma < proxyLuma)
+        if (modelLuma <= 1e-5)
         {
-            // Below what the proxy showed: the frame's own luminance is the target.
-            ratio = originalLuma / max(proxyLuma, 1e-6);
+            // The model can return an empty frame for an input it cannot read. Rescaling that collapses
+            // the picture to black, so the frame is handed back untouched instead.
+            upgraded = original;
         }
         else
         {
-            // Above it, the difference is headroom the proxy could not represent -- brightness the
-            // frame really has and the model never saw. It is handed back on top of the model's own
-            // answer rather than scaled away, which is what kept highlights from being muted.
-            ratio = (modelLuma + max(0.0, originalLuma - proxyLuma)) / modelLuma;
+            float ratio;
+
+            if (originalLuma < proxyLuma)
+            {
+                // Below what the proxy showed: the frame's own luminance is the target.
+                ratio = originalLuma / max(proxyLuma, 1e-6);
+            }
+            else
+            {
+                // Above it, the difference is headroom the proxy could not represent -- brightness the
+                // frame really has and the model never saw. It is handed back on top of the model's own
+                // answer rather than scaled away, which is what kept highlights from being muted.
+                ratio = (modelLuma + max(0.0, originalLuma - proxyLuma)) / modelLuma;
+            }
+
+            // Keep the RGB blend within [0,1]; strength above 1 amplifies the bounded luminance ratio below.
+            upgraded = lerp(original, HueOkLabScaled(model, ratio), saturate(gTransferStrength));
         }
 
-        // Keep the RGB blend within [0,1]; strength above 1 amplifies the bounded luminance ratio below.
-        upgraded = lerp(original, HueOkLab(model * ratio, model), saturate(gTransferStrength));
+        // Detail strength decides how much of the model's picture is reached at all; colour strength
+        // decides whether its colour comes with it. At 0 the frame keeps the game's own hue exactly and
+        // only its light carries the model's verdict; at 1 the model's colour arrives as well.
+        float upgradedLuma = dot(upgraded, kLuma);
+
+        float lumaRatio = (upgradedLuma + kRatioFloor) / (originalLuma + kRatioFloor);
+
+        // Amplify detail through a luminance-ratio power, preserving neutral edits and two-sided bounds.
+        // At strength <= 1.0 the exponent is 1.0 (identity), so avoid the pow().
+        const float safeLumaRatio = max(lumaRatio, 1e-6);
+        const float amplified = gTransferStrength > 1.0
+                                    ? pow(safeLumaRatio, gTransferStrength)
+                                    : safeLumaRatio;
+
+        // Bound both brightening and darkening. A single luminance-derived scale preserves hue.
+        const float guard = max(gMaxRatio, 1.0);
+        float boundedRatio = clamp(amplified, 1.0 / guard, guard);
+
+        // Exactly one while the ratio is already inside the guard, so a frame that never needed bounding
+        // is untouched rather than rounded, and strength zero stays bit-identical.
+        upgraded *= boundedRatio / safeLumaRatio;
+
+        // Both blend endpoints obey the luminance guard. Above colour strength 1, boost OkLab chroma
+        // while preserving lightness/hue, then compress out-of-gamut colours toward neutral.
+        result = lerp(original * boundedRatio, upgraded, min(gColourStrength, 1.0));
+
+        if (gColourStrength > 1.0)
+            result = ClampAp1(FromOkLab(float3(1.0, gColourStrength, gColourStrength) * ToOkLab(max(result, 0.0))));
     }
-
-    // Detail strength decides how much of the model's picture is reached at all; colour strength
-    // decides whether its colour comes with it. At 0 the frame keeps the game's own hue exactly and
-    // only its light carries the model's verdict; at 1 the model's colour arrives as well.
-    float upgradedLuma = dot(upgraded, kLuma);
-
-    // A common luminance floor suppresses unstable ratios in near-black pixels.
-    const float kRatioFloor = 1.0 / 512.0;
-    float lumaRatio = (upgradedLuma + kRatioFloor) / (originalLuma + kRatioFloor);
-
-    // Amplify detail through a luminance-ratio power, preserving neutral edits and two-sided bounds.
-    const float amplified = pow(max(lumaRatio, 1e-6), 1.0 + max(gTransferStrength - 1.0, 0.0));
-
-    // Bound both brightening and darkening. A single luminance-derived scale preserves hue.
-    const float guard = max(gMaxRatio, 1.0);
-    float boundedRatio = clamp(amplified, 1.0 / guard, guard);
-
-    // Exactly one while the ratio is already inside the guard, so a frame that never needed bounding
-    // is untouched rather than rounded, and strength zero stays bit-identical.
-    upgraded *= boundedRatio / max(lumaRatio, 1e-6);
-
-    // Both blend endpoints obey the luminance guard. Above colour strength 1, boost OkLab chroma
-    // while preserving lightness/hue, then compress out-of-gamut colours toward neutral.
-    float3 result = lerp(original * boundedRatio, upgraded, min(gColourStrength, 1.0));
-
-    if (gColourStrength > 1.0)
-        result = ClampAp1(FromOkLab(float3(1.0, gColourStrength, gColourStrength) * ToOkLab(max(result, 0.0))));
-
-    // Replace modes decode the model answer directly; passthrough colour needs no inverse transform.
-    if (gReversibleMode == 2)
-        result = gPassthrough != 0 ? modelDirect : NeutwoDecode(modelDirect);
-    else if (gReversibleMode == 4)
-        result = gPassthrough != 0 ? modelDirect : HybridDecode(modelDirect);
 
     // Restore native luminance detail with a bounded, positive ratio (including near-black edges).
     if ((gReversibleMode == 2 || gReversibleMode == 4) && gModelWorkScale > 0.0 &&
@@ -996,7 +1095,7 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
     {
         // Classify the untouched frame, never NR's recoloured output. Controls
         // attenuate the final edit, including replace mode and all model passes.
-        float3 displayRgb = gPassthrough != 0 ? original : LinearToSrgb(saturate(original));
+        float3 displayRgb = NrPassthrough() ? original : LinearToSrgb(saturate(original));
         float mask = SkinColourWeight(displayRgb);
         float detail = lerp(gEnvironmentDetail, gSkinDetail, mask);
         float colour = lerp(gEnvironmentColour, gSkinColour, mask);
@@ -1013,19 +1112,6 @@ void CSMain(uint3 id : SV_DispatchThreadID, uint3 groupId : SV_GroupID, uint3 gr
         if (gShowSkinMask != 0)
             result = mask.xxx * normScale;
     }
-
-    // The side being shown untouched takes the frame as it arrived, past every step above.
-    if (showOriginal)
-        result = originalSample.rgb;
-
-    // The letterbox. The sampler clamps rather than wrapping, so without this the bars would be the
-    // frame's edge row smeared down the screen.
-    if (outsideFrame)
-        result = float3(0.0, 0.0, 0.0);
-
-    // A hairline so the two sides are never mistaken for one picture.
-    if (onDivider)
-        result = float3(WhitePoint(), WhitePoint(), WhitePoint());
 
     gTarget[id.xy] = float4(max(result, float3(0.0, 0.0, 0.0)), originalSample.a);
 }

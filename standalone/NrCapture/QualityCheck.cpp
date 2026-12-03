@@ -149,22 +149,26 @@ struct QualityProbe {
         resolve.SkinDetail = s.skinDetail; resolve.SkinColour = s.skinColour;
         resolve.EnvironmentDetail = s.environmentDetail; resolve.EnvironmentColour = s.environmentColour;
         gpu.Begin();
-        for (auto* resource : {p.proxy.Get(), reference.Get(), p.original.Get()})
-            Barrier(gpu.commands.Get(), resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        p.Dispatch(7, resolve, p.proxy.Get(), reference.Get(), p.original.Get(), composed.Get(), nullptr);
+        resolve.Passthrough |= 2u; // skipKeep: match Processor::RunLegacy reading immutable input / proxy directly.
+        BarrierBatch pre;
+        pre.Transition(p.proxy.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        pre.Transition(reference.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        pre.Transition(input, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        pre.Flush(gpu.commands.Get());
+        const bool isSdr = (resolve.Passthrough & 1u) != 0;
+        p.Dispatch(7, resolve, p.proxy.Get(), reference.Get(), isSdr ? p.proxy.Get() : input, composed.Get(), nullptr);
         auto* result = composed.Get();
-        if (resolve.Passthrough) {
-            Barrier(gpu.commands.Get(), input, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            Barrier(gpu.commands.Get(), p.sdrInput.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (isSdr) {
             Barrier(gpu.commands.Get(), composed.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-            resolve.Mode = 12; p.Dispatch(56, resolve, composed.Get(), input, p.sdrInput.Get(), linear.Get(), nullptr);
+            resolve.Mode = 12; p.Dispatch(56, resolve, composed.Get(), input, p.proxy.Get(), linear.Get(), nullptr);
             Barrier(gpu.commands.Get(), composed.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            Barrier(gpu.commands.Get(), p.sdrInput.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-            Barrier(gpu.commands.Get(), input, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
             result = linear.Get();
         }
-        for (auto* resource : {p.proxy.Get(), reference.Get(), p.original.Get()})
-            Barrier(gpu.commands.Get(), resource, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        BarrierBatch post;
+        post.Transition(p.proxy.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        post.Transition(reference.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        post.Transition(input, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON);
+        post.Flush(gpu.commands.Get());
         gpu.Submit(); if (!gpu.Drain()) throw std::runtime_error("Reference composition timeout.");
         const auto expectedFrame = Read(gpu, result, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         std::cout << std::format("OptiScaler resolve vs standalone: mean RGB difference {:.10f}\n", Difference(actualFrame, expectedFrame));

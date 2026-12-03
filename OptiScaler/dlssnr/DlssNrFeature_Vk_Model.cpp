@@ -293,7 +293,6 @@ void ModelVk::Impl::Shutdown()
     state.spatialAnswerUnpacked.Destroy(state.device);
     state.spatialProxyNative.Destroy(state.device);
     state.outputNative.Destroy(state.device);
-    state.keep.Destroy(state.device);
     state.exposureMeter.Destroy(state.device);
     state.exposure.Destroy(state.device);
 
@@ -325,6 +324,9 @@ void ModelVk::Impl::Shutdown()
     state.spatialMotionWidth = state.spatialMotionHeight = 0;
     state.spatialDisabled = false;
     state.spatialRan = false;
+    state.spatialStatusValid = false;
+    state.spatialStatusDisabled = false;
+    state.spatialStatusLayout = {};
     state.spatialStatus.clear();
 }
 
@@ -379,10 +381,22 @@ bool ModelVk::Impl::PrepareModels(VkCommandBuffer cmdBuffer, const DlssNrFrameIn
     // Resize. The feature is built for a size and has to be rebuilt when the frame OR the working
     // size changes -- moving the slider is a rebuild, which is why it is compared here.
     // A re-applying pass has no feature; its sentinel profile (never a valid one) makes toggling it a rebuild.
+    // VulkanHost passes receive dynamic tuning sliders per frame in Evaluate(), so slider moves never rebuild them.
     const auto builtProfile = [&](unsigned int pass)
     {
-        return Profiles::PassReapplies(cfg, pass) ? ModelSettings { .intensity = -1.0f }
-                                                  : Profiles::PassSettings(cfg, pass);
+        if (Profiles::PassReapplies(cfg, pass))
+            return ModelSettings { .intensity = -1.0f };
+        auto s = Profiles::PassSettings(cfg, pass);
+        if (Nvfp4::UsesNativeHost(Profiles::RequestedPreset(cfg, pass)))
+        {
+            s.style = 0;
+            s.intensity = 1.0f;
+            s.localStructure = 1.0f;
+            s.localTone = 0.0f;
+            s.skinStructure = -1.0f;
+            s.autoMask = true;
+        }
+        return s;
     };
     bool profileChanged = state.activePasses != passes;
     for (unsigned int pass = 0; pass < passes; ++pass)
@@ -421,19 +435,20 @@ bool ModelVk::Impl::PrepareModels(VkCommandBuffer cmdBuffer, const DlssNrFrameIn
         state.spatialProxyNative.Destroy(state.device);
         state.outputNative.Destroy(state.device);
 
-        // output is the model's target, so it is the working size. proxy and keep are full: proxy is
-        // the source the downsample reads, keep is the untouched frame the resolve composites onto.
+        // output is the model's target, so it is the working size. proxy is full (immutable colour is
+        // bound directly as original in Resolve, avoiding a separate keep surface).
         // outputNative is the native buffer the supersample down-leg averages the answer into.
-        // depthSmall / motionSmall hold the matched guides below native; they are made whether or
-        // not MatchGuides is on, so the switch can be flipped at run time without a resize.
+        // depthSmall / motionSmall hold the matched guides below native; depthSmall is skipped when
+        // all active passes use VulkanHost (which never reads depth).
         const bool belowNative = reduced && workWidth < width;
+        const bool needsRuntime = Profiles::NeedsRuntime(cfg, passes);
         const bool ok =
             CreateImage(state.output, workWidth, workHeight, working) &&
             (passes == 1 || (CreateImage(state.scratch, workWidth, workHeight, working) &&
                              CreateImage(state.passClamp, workWidth, workHeight, working))) &&
-            CreateImage(state.proxy, width, height, working) && CreateImage(state.keep, width, height, working) &&
+            CreateImage(state.proxy, width, height, working) &&
             (!reduced || CreateImage(state.proxySmall, workWidth, workHeight, working)) &&
-            (!belowNative || (CreateImage(state.depthSmall, workWidth, workHeight, VK_FORMAT_R32_SFLOAT) &&
+            (!belowNative || ((!needsRuntime || CreateImage(state.depthSmall, workWidth, workHeight, VK_FORMAT_R32_SFLOAT)) &&
                               CreateImage(state.motionSmall, workWidth, workHeight, VK_FORMAT_R32G32B32A32_SFLOAT))) &&
             (workScale <= 1.0f || CreateImage(state.outputNative, width, height, working));
 

@@ -310,11 +310,42 @@ AMP_INLINE void pack_a(const u32 (*acc)[2], u32* w)
 }
 // float16 pair of n-fragment j, row r (0: g, 1: g + 8) from the 4 A-operand words (exact decode)
 AMP_INLINE u32 pair_h(const u32* w, u32 j, u32 r) { return amp_e4m3x2_to_h2((w[(j >> 1) * 2u + r] >> (16u * (j & 1u))) & 0xFFFFu); }
+// decode all four n-fragments of row r (0: g, 1: g + 8) from the 4 A-operand words
+AMP_INLINE void decode_row(const u32* w, u32 r, u32* h)
+{
+#if NR_NATIVE_FP8
+    asm("{ .reg .b16 b0, b1; mov.b32 {b0, b1}, %2; "
+        "cvt.rn.f16x2.e4m3x2 %0, b0; cvt.rn.f16x2.e4m3x2 %1, b1; }"
+        : "=r"(h[0]), "=r"(h[1]) : "r"(w[r]));
+    asm("{ .reg .b16 b0, b1; mov.b32 {b0, b1}, %2; "
+        "cvt.rn.f16x2.e4m3x2 %0, b0; cvt.rn.f16x2.e4m3x2 %1, b1; }"
+        : "=r"(h[2]), "=r"(h[3]) : "r"(w[2u + r]));
+#else
+#pragma unroll
+    for (u32 j = 0; j < 4; ++j) h[j] = pair_h(w, j, r);
+#endif
+}
 AMP_INLINE u32 swap_h(u32 x) { return amp_prmt(x, x, 0x1032u); }
 AMP_INLINE u32 shfl(u32 v, int src) { return __shfl_sync(0xffffffffu, v, src); }
 AMP_INLINE u32 shfl_x(u32 v, int m) { return __shfl_xor_sync(0xffffffffu, v, m); }
 AMP_INLINE amp_v4 ldw(const u8* p) { return amp_load_nc(p); }               // weights: read-only for the launch
+AMP_INLINE u32 ldw32(const u8* p)
+{
+    u32 v;
+    asm("ld.global.nc.u32 %0, [%1];" : "=r"(v) : "l"((u64)p));
+    return v;
+}
+// Re-read CTA coordinates in store/ds epilogues so ptxas does not CSE input coordinates across MLP/QKV/attention.
+AMP_INLINE int cta_x() { int v; asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(v)); return v; }
+AMP_INLINE int cta_y() { int v; asm volatile("mov.u32 %0, %%ctaid.y;" : "=r"(v)); return v; }
 AMP_INLINE amp_v4 lds(const u8* p) { return *(const amp_v4*)p; }
+AMP_INLINE amp_v4 lds_nh(const u8* p)
+{
+    amp_v4 v;
+    asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
+                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(amp_smem(p)));
+    return v;
+}
 AMP_INLINE void sts(u8* p, const u32* w) { amp_v4 v; v.x = w[0]; v.y = w[1]; v.z = w[2]; v.w = w[3]; *(amp_v4*)p = v; }
 // the four n-fragment B operands of two consecutive 512-byte weight slices (16 outputs each)
 AMP_INLINE void bfrag2(const u8* slice0, u32 lane, BF* b)
@@ -403,77 +434,101 @@ AMP_INLINE u32 den_reduce(u32 A, u32 B, u32 Cc, u32 D, u32 L)
 #if NR_NATIVE_FP8 && HEADS == 1
 #define NR_SINGLE_WARP 1
 #define NR_TILE_BARRIER() ((void)0)
-#define NR_MLP_LOOP _Pragma("unroll")
 #else
 #define NR_SINGLE_WARP 0
 #define NR_TILE_BARRIER() __syncthreads()
-#define NR_MLP_LOOP _Pragma("unroll 1")
 #endif
-#if NR_NATIVE_FP8 && HEADS <= 2
+
+#if NR_NATIVE_FP8
+#define NR_ALIAS_SMEM 1
+#define NR_LDS_NH (HEADS >= 2 ? 1 : 0)
+#if HEADS == 1
+#define NR_MLP_LOOP _Pragma("unroll")
+#define NR_EXP_LOOP _Pragma("unroll")
+#define NR_CON_LOOP _Pragma("unroll")
+#define NR_QKV_LOOP _Pragma("unroll")
+#define NR_OUT_LOOP _Pragma("unroll")
+#elif HEADS == 2
+#define NR_MLP_LOOP _Pragma("unroll 1")
+#define NR_EXP_LOOP _Pragma("unroll 2")
+#define NR_CON_LOOP _Pragma("unroll 2")
+#define NR_QKV_LOOP _Pragma("unroll 1")
+#define NR_OUT_LOOP _Pragma("unroll 2")
+#elif HEADS == 4
+#define NR_MLP_LOOP _Pragma("unroll 1")
+#define NR_EXP_LOOP _Pragma("unroll 4")
+#define NR_CON_LOOP _Pragma("unroll 2")
+#define NR_QKV_LOOP _Pragma("unroll 2")
+#define NR_OUT_LOOP _Pragma("unroll 2")
+#else
+#define NR_MLP_LOOP _Pragma("unroll 1")
+#define NR_EXP_LOOP _Pragma("unroll 8")
+#define NR_CON_LOOP _Pragma("unroll 2")
+#define NR_QKV_LOOP _Pragma("unroll 2")
+#define NR_OUT_LOOP _Pragma("unroll 2")
+#endif
 #define NR_CHANNEL_LOOP _Pragma("unroll")
 #else
+#define NR_ALIAS_SMEM 0
+#define NR_LDS_NH 0
+#define NR_MLP_LOOP _Pragma("unroll 1")
+#define NR_EXP_LOOP _Pragma("unroll 1")
+#define NR_CON_LOOP _Pragma("unroll 1")
+#define NR_QKV_LOOP _Pragma("unroll 1")
+#define NR_OUT_LOOP _Pragma("unroll 1")
 #define NR_CHANNEL_LOOP _Pragma("unroll 1")
 #endif
+
 extern "C" __global__ void amp_fused_swin(Params p)
 {
     __shared__ __align__(16) u8 WIN[4u * NB * 512u];
-#if NR_NATIVE_FP8 && HEADS <= 2
-    // QKV consumes the window before attention writes its context.
+#if NR_ALIAS_SMEM
+    // QKV consumes the window before attention writes its context; output proj consumes context before pooling.
     u8* const CTX = WIN;
 #else
     __shared__ __align__(16) u8 CTX[4u * NB * 512u];
 #endif
 #if VARIANT == 2
-#if NR_NATIVE_FP8 && HEADS == 1
+#if NR_ALIAS_SMEM
     u8* const POOL = WIN;
 #else
     __shared__ __align__(16) u8 POOL[NB * 512u];
 #endif
 #endif
-#if HEADS == 1 && VARIANT == 3
-#if NR_NATIVE_FP8
-    amp_v4 residual[4][2];                      // each lane reads back its own unrounded blend
-#else
-    __shared__ __align__(16) u8 XF[4u * 2u * 32u * 16u];
-#endif
-#endif
-#if NR_NATIVE_FP8 && HEADS == 1
+#if NR_SINGLE_WARP
     // A lane owns these four tiles throughout the single-head block.
     amp_v4 localWin[4];
 #define LOAD_WIN(tile, k) localWin[tile]
 #define STORE_WIN(tile, k, v) localWin[tile] = amp_v4{v[0], v[1], v[2], v[3]}
 #else
+#if NR_LDS_NH
+#define LOAD_WIN(tile, k) lds_nh(WIN + BLK(tile, k) + lane * 16u)
+#else
 #define LOAD_WIN(tile, k) lds(WIN + BLK(tile, k) + lane * 16u)
+#endif
 #define STORE_WIN(tile, k, v) sts(WIN + BLK(tile, k) + lane * 16u, v)
 #endif
-#if NR_NATIVE_FP8 && HEADS == 1
+#if NR_SINGLE_WARP
     amp_v4 localContext[4];
 #define LOAD_CTX(tile, k) localContext[tile]
 #define STORE_CTX(tile, k, v) localContext[tile] = amp_v4{v[0], v[1], v[2], v[3]}
 #else
+#if NR_LDS_NH
+#define LOAD_CTX(tile, k) lds_nh(CTX + BLK(tile, k) + lane * 16u)
+#else
 #define LOAD_CTX(tile, k) lds(CTX + BLK(tile, k) + lane * 16u)
+#endif
 #define STORE_CTX(tile, k, v) sts(CTX + BLK(tile, k) + lane * 16u, v)
 #endif
     const u32 lane = threadIdx.x & 31u, g = lane >> 2, t = lane & 3u;
     const u32 w = NR_SINGLE_WARP ? 0u : threadIdx.y;
-    const bool leader = (threadIdx.x | threadIdx.y) == 0u;
-    const int x0 = p.sx + 8 * (int)blockIdx.x, y0 = p.sy + 8 * (int)blockIdx.y;
-    const int TW = p.W >> 2, TH = p.H >> 2, tx0 = x0 >> 2, ty0 = y0 >> 2;
     const u8* const rec = p.rec;
-
-    bool inside[4];
-    u64 tile_at[4];
-#pragma unroll
-    for (u32 s = 0; s < 4; ++s) {
-        const int ty = ty0 + (int)(s >> 1), tx = tx0 + (int)(s & 1u);
-        inside[s] = ty >= 0 && ty < TH && tx >= 0 && tx < TW;
-        tile_at[s] = (u64)(u32)(ty * TW + tx) * (16u * C) + w * 512u + lane * 16u;
-    }
 
     // ---- wait for the producer's windows under this one --------------------------------------------------------------
 #if WAIT
     if (p.pflags) {
-        if (leader) {
+        if ((threadIdx.x | threadIdx.y) == 0u) {
+            const int x0 = p.sx + 8 * (int)blockIdx.x, y0 = p.sy + 8 * (int)blockIdx.y;
             const int gx = (p.W - min(p.psx, 0) + 7) >> 3, gy = (p.H - min(p.psy, 0) + 7) >> 3;
             const int dy = y0 - p.psy, dx = x0 - p.psx;
             const int r0 = max(dy, 0) >> 3, r1 = min(dy + 8 > 0 ? ((dy + 7) >> 3) + 1 : 0, gy);
@@ -487,8 +542,12 @@ extern "C" __global__ void amp_fused_swin(Params p)
 #endif
 
     // ---- the block's input x: e4m3 A words of channel block w of the four tiles, into WIN ---------------------------
-#if VARIANT == 3
+    // macc: the mid projection's accumulator (multi-head), or the contraction's (single head, seeded with the residual)
+    u32 macc[4][4][2];
     {
+        const int x0 = p.sx + 8 * (int)blockIdx.x, y0 = p.sy + 8 * (int)blockIdx.y;
+        const int TW = p.W >> 2, TH = p.H >> 2, tx0 = x0 >> 2, ty0 = y0 >> 2;
+#if VARIANT == 3
         // the 4x4 coarse pixels under the window (2C channels, view layout) -> CTX as 2 NB K blocks; warp w loads 2w, 2w+1
 #if HEADS == 1
         const int cr = p.H / 2, cc = p.W / 2;
@@ -518,25 +577,35 @@ extern "C" __global__ void amp_fused_swin(Params p)
         // 2C -> C projection: warp w's 32 channels, K blocks in order, accumulator from 0
         u32 pr[4][2];
         ZERO4x2(pr)
+#if NR_NATIVE_FP8 && HEADS <= 2
+#pragma unroll
+#elif NR_NATIVE_FP8
+#pragma unroll 2
+#endif
         for (u32 kb = 0; kb < 2u * NB; ++kb) {
             BF b[4];
             bfrag2(rec + R_RESAMPLE + kb * (32u * C) + w * 1024u, lane, b);
 #if NR_SINGLE_WARP
             const AF a = afrag_v(coarse[kb]);
+#elif NR_LDS_NH
+            const AF a = afrag_v(lds_nh(CTX + kb * 512u + lane * 16u));
 #else
             const AF a = afrag_v(lds(CTX + kb * 512u + lane * 16u));
 #endif
 #pragma unroll
             for (u32 j = 0; j < 4; ++j) mma(pr[j], a, b[j]);
         }
-#if NR_NATIVE_FP8 && HEADS == 2
+#if NR_ALIAS_SMEM && !NR_SINGLE_WARP
         NR_TILE_BARRIER(); // Every warp has read the coarse tiles before WIN reuses them.
 #endif
         // skip (tile layout) * gain + the replicated projection
         u32 gain[4];
 #pragma unroll
-        for (u32 j = 0; j < 4; ++j) gain[j] = *(const u32*)(rec + R_GAIN + 4u * (16u * w + 4u * j + t));
+        for (u32 j = 0; j < 4; ++j) gain[j] = ldw32(rec + R_GAIN + 4u * (16u * w + 4u * j + t));
 #if HEADS == 1
+        u32 rsw[4];
+#pragma unroll
+        for (u32 j = 0; j < 4; ++j) rsw[j] = ldw32(rec + R_RS + 4u * (4u * j + t));
         const int er = p.e0 > 0 ? p.e0 : p.H, ec = p.e1 > 0 ? p.e1 : p.W;
         const int STH = er >> 2, STW = ec >> 2;
 #else
@@ -546,6 +615,7 @@ extern "C" __global__ void amp_fused_swin(Params p)
         for (u32 s = 0; s < 4; ++s) {
             const int sty = ty0 + (int)(s >> 1), stx = tx0 + (int)(s & 1u);
             const bool sin = sty >= 0 && sty < STH && stx >= 0 && stx < STW;
+            const bool tile_in = sty >= 0 && sty < TH && stx >= 0 && stx < TW;
             amp_v4 sk = {0u, 0u, 0u, 0u};
             if (sin) sk = amp_load_cg(p.skip + (u64)(u32)(sty * STW + stx) * (16u * C) + w * 512u + lane * 16u);
             const u32 skw[4] = {sk.x, sk.y, sk.z, sk.w};
@@ -554,93 +624,79 @@ extern "C" __global__ void amp_fused_swin(Params p)
             for (u32 r = 0; r < 2; ++r) {
                 const u32 mc7 = 4u * r + 2u * (s & 1u) + ((g & 3u) >> 1);    // coarse token & 7 (its >> 3 is s >> 1)
                 const int src = (int)(4u * mc7 + t);
+                u32 skh[4];
+                decode_row(skw, r, skh);
 #pragma unroll
                 for (u32 j = 0; j < 4; ++j) {
                     const u32 proj = shfl(pr[j][s >> 1], src);
-                    const u32 skh = pair_h(skw, j, r);
 #if AMP_UP_FMA
-                    u32 v = amp_h2_fma(skh, gain[j], proj);
+                    u32 v = amp_h2_fma(skh[j], gain[j], proj);
 #else
-                    u32 v = amp_h2_add(amp_h2_mul(skh, gain[j]), proj);
+                    u32 v = amp_h2_add(amp_h2_mul(skh[j], gain[j]), proj);
 #endif
 #if AMP_UP_ZERO_OUT
-                    if (!inside[s]) v = 0u;
+                    if (!tile_in) v = 0u;
 #endif
                     bl[j][r] = v;
+#if HEADS == 1
+                    macc[s][j][r] = amp_h2_mul(v, rsw[j]);
+#endif
                 }
             }
             u32 xw[4];
             pack_a(bl, xw);
             STORE_WIN(s, w, xw);
-#if HEADS == 1
+        }
+#else
+#pragma unroll
+        for (u32 s = 0; s < 4; ++s) {
+            const int ty = ty0 + (int)(s >> 1), tx = tx0 + (int)(s & 1u);
+            const bool tile_in = ty >= 0 && ty < TH && tx >= 0 && tx < TW;
+            u32 xw[4] = {0u, 0u, 0u, 0u};
+#if VARIANT == 1
+            const int vr = p.d0 > 0 ? p.d0 : p.H, vc = p.d1 > 0 ? p.d1 : p.W;
 #pragma unroll
             for (u32 r = 0; r < 2; ++r) {
-                const u32 v[4] = {bl[0][r], bl[1][r], bl[2][r], bl[3][r]};
-#if NR_SINGLE_WARP
-                residual[s][r] = {v[0], v[1], v[2], v[3]};
+                const u32 m = g + 8u * r;
+                const int py = ty * 4 + (int)(m >> 2), px = tx * 4 + (int)(m & 3u);
+                const bool in = py >= 0 && py < vr && px >= 0 && px < vc && tile_in;
+#pragma unroll
+                for (u32 a = 0; a < 2; ++a)
+                    if (in) xw[2u * a + r] = amp_load_cg32(p.in + ((u64)(u32)((int)(2u * w + a) * vr + py) * (u32)vc + (u32)px) * 16u + t * 4u);
+            }
 #else
-                sts(XF + ((s * 2u + r) * 32u + lane) * 16u, v);
-#endif
+            if (tile_in) {
+                const amp_v4 v = amp_load_cg(p.in + (u64)(u32)(ty * TW + tx) * (16u * C) + w * 512u + lane * 16u);
+                xw[0] = v.x; xw[1] = v.y; xw[2] = v.z; xw[3] = v.w;
             }
 #endif
-        }
-    }
-#else
-#pragma unroll
-    for (u32 s = 0; s < 4; ++s) {
-        u32 xw[4] = {0u, 0u, 0u, 0u};
-#if VARIANT == 1
-        const int vr = p.d0 > 0 ? p.d0 : p.H, vc = p.d1 > 0 ? p.d1 : p.W;
-#pragma unroll
-        for (u32 r = 0; r < 2; ++r) {
-            const u32 m = g + 8u * r;
-            const int py = (ty0 + (int)(s >> 1)) * 4 + (int)(m >> 2), px = (tx0 + (int)(s & 1u)) * 4 + (int)(m & 3u);
-            const bool in = py >= 0 && py < vr && px >= 0 && px < vc && inside[s];
-#pragma unroll
-            for (u32 a = 0; a < 2; ++a)
-                if (in) xw[2u * a + r] = amp_load_cg32(p.in + ((u64)(u32)((int)(2u * w + a) * vr + py) * (u32)vc + (u32)px) * 16u + t * 4u);
-        }
-#else
-        if (inside[s]) {
-            const amp_v4 v = amp_load_cg(p.in + tile_at[s]);
-            xw[0] = v.x; xw[1] = v.y; xw[2] = v.z; xw[3] = v.w;
+            STORE_WIN(s, w, xw);
         }
 #endif
-        STORE_WIN(s, w, xw);
     }
-#endif
     NR_TILE_BARRIER();
 
     // ---- MLP ----------------------------------------------------------------------------------------------------------
-    // macc: the mid projection's accumulator (multi-head), or the contraction's (single head, seeded with the residual)
-    u32 macc[4][4][2];
-    u32 rsw[4];
-#pragma unroll
-    for (u32 j = 0; j < 4; ++j) rsw[j] = *(const u32*)(rec + R_RS + 4u * (16u * w + 4u * j + t));
 #if HEADS == 1
+#if VARIANT != 3
+    {
+        u32 rsw[4];
 #pragma unroll
-    for (u32 s = 0; s < 4; ++s) {
-#if VARIANT == 3
+        for (u32 j = 0; j < 4; ++j) rsw[j] = ldw32(rec + R_RS + 4u * (4u * j + t));
 #pragma unroll
-        for (u32 r = 0; r < 2; ++r) {
-#if NR_SINGLE_WARP
-            const amp_v4 v = residual[s][r];
-#else
-            const amp_v4 v = lds(XF + ((s * 2u + r) * 32u + lane) * 16u);
-#endif
-            const u32 bl[4] = {v.x, v.y, v.z, v.w};
+        for (u32 s = 0; s < 4; ++s) {
+            const amp_v4 v = LOAD_WIN(s, 0u);
+            const u32 xw[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
-            for (u32 j = 0; j < 4; ++j) macc[s][j][r] = amp_h2_mul(bl[j], rsw[j]);
+            for (u32 r = 0; r < 2; ++r) {
+                u32 xh[4];
+                decode_row(xw, r, xh);
+#pragma unroll
+                for (u32 j = 0; j < 4; ++j) macc[s][j][r] = amp_h2_mul(xh[j], rsw[j]);
+            }
         }
-#else
-        const amp_v4 v = LOAD_WIN(s, 0u);
-        const u32 xw[4] = {v.x, v.y, v.z, v.w};
-#pragma unroll
-        for (u32 j = 0; j < 4; ++j)
-#pragma unroll
-            for (u32 r = 0; r < 2; ++r) macc[s][j][r] = amp_h2_mul(pair_h(xw, j, r), rsw[j]);
-#endif
     }
+#endif
 #else
 #pragma unroll
     for (u32 s = 0; s < 4; ++s) ZERO4x2(macc[s])
@@ -651,7 +707,7 @@ NR_MLP_LOOP
 #pragma unroll
         for (u32 s = 0; s < 4; ++s) ZERO4x2(eacc[s])
         const u8* const we = rec + R_EXPAND + w * (NB * 4096u) + pass * 1024u;
-NR_CHANNEL_LOOP
+NR_EXP_LOOP
         for (u32 kb = 0; kb < NB; ++kb) {
             BF b[4];
             bfrag2(we + kb * 4096u, lane, b);
@@ -688,14 +744,22 @@ NR_CHANNEL_LOOP
 #pragma unroll
         for (u32 j = 0; j < 4; ++j) { yacc[s][j][0] = macc[s][j][0]; yacc[s][j][1] = macc[s][j][1]; }
 #else
+    {
+        u32 rsw[4];
 #pragma unroll
-    for (u32 s = 0; s < 4; ++s) {
-        const amp_v4 v = LOAD_WIN(s, w);
-        const u32 xw[4] = {v.x, v.y, v.z, v.w};
+        for (u32 j = 0; j < 4; ++j) rsw[j] = ldw32(rec + R_RS + 4u * (16u * w + 4u * j + t));
 #pragma unroll
-        for (u32 j = 0; j < 4; ++j)
+        for (u32 s = 0; s < 4; ++s) {
+            const amp_v4 v = LOAD_WIN(s, w);
+            const u32 xw[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
-            for (u32 r = 0; r < 2; ++r) yacc[s][j][r] = amp_h2_mul(pair_h(xw, j, r), rsw[j]);
+            for (u32 r = 0; r < 2; ++r) {
+                u32 xh[4];
+                decode_row(xw, r, xh);
+#pragma unroll
+                for (u32 j = 0; j < 4; ++j) yacc[s][j][r] = amp_h2_mul(xh[j], rsw[j]);
+            }
+        }
     }
     NR_TILE_BARRIER();                            // everyone is done with x
 #pragma unroll
@@ -705,7 +769,7 @@ NR_CHANNEL_LOOP
         STORE_WIN(s, w, mw);
     }
     NR_TILE_BARRIER();
-NR_CHANNEL_LOOP
+NR_CON_LOOP
     for (u32 kb = 0; kb < NB; ++kb) {
         BF b[4];
         bfrag2(rec + R_CONTRACT + kb * (NB * 1024u) + w * 1024u, lane, b);
@@ -727,15 +791,51 @@ NR_CHANNEL_LOOP
     }
 #if HEADS == 1
     // the single-head attention residual: float16 y * ars, kept as the output projection's seed
-    u32 ars[4];
+    {
+        u32 ars[4];
 #pragma unroll
-    for (u32 j = 0; j < 4; ++j) ars[j] = *(const u32*)(rec + R_ARS + 4u * (16u * w + 4u * j + t));
+        for (u32 j = 0; j < 4; ++j) ars[j] = ldw32(rec + R_ARS + 4u * (4u * j + t));
 #pragma unroll
-    for (u32 s = 0; s < 4; ++s)
+        for (u32 s = 0; s < 4; ++s)
 #pragma unroll
-        for (u32 j = 0; j < 4; ++j) { yacc[s][j][0] = amp_h2_mul(yacc[s][j][0], ars[j]); yacc[s][j][1] = amp_h2_mul(yacc[s][j][1], ars[j]); }
+            for (u32 j = 0; j < 4; ++j) { yacc[s][j][0] = amp_h2_mul(yacc[s][j][0], ars[j]); yacc[s][j][1] = amp_h2_mul(yacc[s][j][1], ars[j]); }
+    }
 #endif
     NR_TILE_BARRIER();
+
+#if VARIANT == 4
+#define STORE_OUT_TILE(s, ow)                                                                                                  \
+    do {                                                                                                                       \
+        const int _TW = p.W >> 2, _TH = p.H >> 2;                                                                              \
+        const int _ty = ((p.sy + 8 * cta_y()) >> 2) + (int)((s) >> 1);                                                         \
+        const int _tx = ((p.sx + 8 * cta_x()) >> 2) + (int)((s) & 1u);                                                         \
+        const int vr = p.d0 > 0 ? p.d0 : p.H, vc = p.d1 > 0 ? p.d1 : p.W;                                                      \
+        if (_ty >= 0 && _ty < _TH && _tx >= 0 && _tx < _TW) {                                                                  \
+            _Pragma("unroll")                                                                                                  \
+            for (u32 r = 0; r < 2; ++r) {                                                                                      \
+                const u32 m = g + 8u * r;                                                                                      \
+                const int py = _ty * 4 + (int)(m >> 2), px = _tx * 4 + (int)(m & 3u);                                          \
+                if (py >= 0 && py < vr && px >= 0 && px < vc) {                                                                \
+                    _Pragma("unroll")                                                                                          \
+                    for (u32 a = 0; a < 2; ++a)                                                                                \
+                        *(u32*)(p.out + ((u64)(u32)((int)(2u * w + a) * vr + py) * (u32)vc + (u32)px) * 16u + t * 4u) =        \
+                            (ow)[2u * a + r];                                                                                  \
+                }                                                                                                              \
+            }                                                                                                                  \
+        }                                                                                                                      \
+    } while (0)
+#else
+#define STORE_OUT_TILE(s, ow)                                                                                                  \
+    do {                                                                                                                       \
+        const int _TW = p.W >> 2, _TH = p.H >> 2;                                                                              \
+        const int _ty = ((p.sy + 8 * cta_y()) >> 2) + (int)((s) >> 1);                                                         \
+        const int _tx = ((p.sx + 8 * cta_x()) >> 2) + (int)((s) & 1u);                                                         \
+        if (_ty >= 0 && _ty < _TH && _tx >= 0 && _tx < _TW) {                                                                  \
+            amp_v4 v; v.x = (ow)[0]; v.y = (ow)[1]; v.z = (ow)[2]; v.w = (ow)[3];                                              \
+            *(amp_v4*)(p.out + (u64)(u32)(_ty * _TW + _tx) * (16u * C) + w * 512u + lane * 16u) = v;                           \
+        }                                                                                                                      \
+    } while (0)
+#endif
 
     // ---- QKV of head w: K, V, then Q, each over all K blocks of y ----------------------------------------------------
     u32 kw[4][4], vw[4][4], qw[4][4];           // e4m3 words: K and Q as A operands, V transposed (B words per tile, nf)
@@ -746,7 +846,7 @@ NR_CHANNEL_LOOP
         u32 acc[4][4][2];
 #pragma unroll
         for (u32 s = 0; s < 4; ++s) ZERO4x2(acc[s])
-NR_CHANNEL_LOOP
+NR_QKV_LOOP
         for (u32 kb = 0; kb < NB; ++kb) {
             BF b[4];
             bfrag2(wqkv + kb * (NB * 3072u) + slice * 512u, lane, b);
@@ -767,27 +867,34 @@ NR_CHANNEL_LOOP
                 for (u32 j = 0; j < 4; ++j)
                     vw[s][j] = e4(amp_transpose8(acc[s][j][0]), amp_transpose8(acc[s][j][1]));
         } else {
-            const float hs = *(const float*)(rec + R_SCAL + 4u * w);
+            const float hs = __uint_as_float(ldw32(rec + R_SCAL + 4u * w));
             const u32 hs2 = amp_h2_pack(hs, hs);
 #pragma unroll
             for (u32 s = 0; s < 4; ++s) norm_rows(acc[s], true, hs2, qw[s]);
         }
     }
 
-#if NR_NATIVE_FP8 && HEADS == 2
+#if NR_ALIAS_SMEM && !NR_SINGLE_WARP
     amp_v4 residualY[4];
-#pragma unroll
-    for (u32 tile = 0; tile < 4; ++tile) residualY[tile] = LOAD_WIN(tile, w);
-    NR_TILE_BARRIER(); // Finish QKV and save the residual before CTX overwrites WIN.
+    // Save tiles 0..1 before gp=0 overwrites WIN[0..1]; tiles 2..3 stay in WIN[2..3] until gp=1 (after qw[0..1] die).
+    residualY[0] = LOAD_WIN(0u, w);
+    residualY[1] = LOAD_WIN(1u, w);
+    NR_TILE_BARRIER(); // Finish QKV and save tiles 0..1 before CTX[0..1] overwrites WIN[0..1].
 #endif
     // ---- attention, two query tiles at a time ---------------------------------------------------------------------------
     const u8* const wbias = rec + R_BIAS + w * 8192u;
-#if NR_NATIVE_FP8 && HEADS == 1
+#if NR_NATIVE_FP8
 #pragma unroll
 #else
 NR_CHANNEL_LOOP
 #endif
     for (u32 gp = 0; gp < 2; ++gp) {
+#if NR_ALIAS_SMEM && !NR_SINGLE_WARP
+        if (gp == 1u) {
+            residualY[2] = LOAD_WIN(2u, w);
+            residualY[3] = LOAD_WIN(3u, w);
+        }
+#endif
         u32 n[2][8][2];                         // logits -> numerators, [query tile][key fragment][row]
 #pragma unroll
         for (u32 qq = 0; qq < 2; ++qq) {
@@ -835,7 +942,8 @@ NR_CHANNEL_LOOP
         for (u32 qq = 0; qq < 2; ++qq) {
             const u32 qt = 2u * gp + qq;
             const u32 rq0 = shfl(rc, (int)(16u * qq + g)), rq1 = shfl(rc, (int)(16u * qq + g + 8u));
-            u32 pa[2][4];                       // P as A operands of the two k32 steps
+            u32 ctx[4][2];
+            ZERO4x2(ctx)
 #pragma unroll
             for (u32 ks = 0; ks < 2; ++ks) {
                 u32 pv[4][2];
@@ -844,13 +952,9 @@ NR_CHANNEL_LOOP
                     pv[j][0] = amp_h2_mul(n[qq][4 * ks + j][0], rq0);
                     pv[j][1] = amp_h2_mul(n[qq][4 * ks + j][1], rq1);
                 }
-                pack_a(pv, pa[ks]);
-            }
-            u32 ctx[4][2];
-            ZERO4x2(ctx)
-#pragma unroll
-            for (u32 ks = 0; ks < 2; ++ks) {
-                const AF a = afrag4(pa[ks]);
+                u32 pa[4];
+                pack_a(pv, pa);
+                const AF a = afrag4(pa);
 #pragma unroll
                 for (u32 j = 0; j < 4; ++j) mma(ctx[j], a, bfrag(vw[2 * ks][j], vw[2 * ks + 1][j]));
             }
@@ -862,6 +966,7 @@ NR_CHANNEL_LOOP
 
     // ---- output projection with the attention residual -------------------------------------------------------------------
     u32 o[4][4][2];
+#define OUT_ACC o
 #if HEADS == 1
 #pragma unroll
     for (u32 s = 0; s < 4; ++s)
@@ -871,24 +976,27 @@ NR_CHANNEL_LOOP
     {
         u32 ars[4];
 #pragma unroll
-        for (u32 j = 0; j < 4; ++j) ars[j] = *(const u32*)(rec + R_ARS + 4u * (16u * w + 4u * j + t));
+        for (u32 j = 0; j < 4; ++j) ars[j] = ldw32(rec + R_ARS + 4u * (16u * w + 4u * j + t));
 #pragma unroll
         for (u32 s = 0; s < 4; ++s) {
-#if NR_NATIVE_FP8 && HEADS == 2
+#if NR_ALIAS_SMEM
             const amp_v4 v = residualY[s];
 #else
             const amp_v4 v = LOAD_WIN(s, w);
 #endif
             const u32 yw[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
-            for (u32 j = 0; j < 4; ++j)
+            for (u32 r = 0; r < 2; ++r) {
+                u32 yh[4];
+                decode_row(yw, r, yh);
 #pragma unroll
-                for (u32 r = 0; r < 2; ++r) o[s][j][r] = amp_h2_mul(pair_h(yw, j, r), ars[j]);
+                for (u32 j = 0; j < 4; ++j) o[s][j][r] = amp_h2_mul(yh[j], ars[j]);
+            }
         }
     }
 #endif
     NR_TILE_BARRIER();                            // all contexts are in CTX
-NR_CHANNEL_LOOP
+NR_OUT_LOOP
     for (u32 kb = 0; kb < NB; ++kb) {
         BF b[4];
         bfrag2(rec + R_OUT + kb * (NB * 1024u) + w * 1024u, lane, b);
@@ -901,29 +1009,45 @@ NR_CHANNEL_LOOP
     }
 
     // ---- stores ---------------------------------------------------------------------------------------------------------
+#if HEADS == 1
+    {
+        const int _TW = p.W >> 2, _TH = p.H >> 2;
+        const int _tx0 = (p.sx + 8 * cta_x()) >> 2, _ty0 = (p.sy + 8 * cta_y()) >> 2;
+#if VARIANT == 4
+        const int vr = p.d0 > 0 ? p.d0 : p.H, vc = p.d1 > 0 ? p.d1 : p.W;
+#endif
+#pragma unroll
+        for (u32 s = 0; s < 4; ++s) {
+            u32 ow[4];
+            pack_a(o[s], ow);
+            const int _ty = _ty0 + (int)(s >> 1), _tx = _tx0 + (int)(s & 1u);
+            if (_ty >= 0 && _ty < _TH && _tx >= 0 && _tx < _TW) {
+#if VARIANT == 4
+#pragma unroll
+                for (u32 r = 0; r < 2; ++r) {
+                    const u32 m = g + 8u * r;
+                    const int py = _ty * 4 + (int)(m >> 2), px = _tx * 4 + (int)(m & 3u);
+                    if (py >= 0 && py < vr && px >= 0 && px < vc) {
+#pragma unroll
+                        for (u32 a = 0; a < 2; ++a)
+                            *(u32*)(p.out + ((u64)(u32)((int)a * vr + py) * (u32)vc + (u32)px) * 16u + t * 4u) = ow[2u * a + r];
+                    }
+                }
+#else
+                amp_v4 v; v.x = ow[0]; v.y = ow[1]; v.z = ow[2]; v.w = ow[3];
+                *(amp_v4*)(p.out + (u64)(u32)(_ty * _TW + _tx) * (16u * C) + lane * 16u) = v;
+#endif
+            }
+        }
+    }
+#else
 #pragma unroll
     for (u32 s = 0; s < 4; ++s) {
         u32 ow[4];
         pack_a(o[s], ow);
-#if VARIANT == 4
-        const int vr = p.d0 > 0 ? p.d0 : p.H, vc = p.d1 > 0 ? p.d1 : p.W;
-#pragma unroll
-        for (u32 r = 0; r < 2; ++r) {
-            const u32 m = g + 8u * r;
-            const int py = (ty0 + (int)(s >> 1)) * 4 + (int)(m >> 2), px = (tx0 + (int)(s & 1u)) * 4 + (int)(m & 3u);
-            if (inside[s] && py >= 0 && py < vr && px >= 0 && px < vc) {
-#pragma unroll
-                for (u32 a = 0; a < 2; ++a)
-                    *(u32*)(p.out + ((u64)(u32)((int)(2u * w + a) * vr + py) * (u32)vc + (u32)px) * 16u + t * 4u) = ow[2u * a + r];
-            }
-        }
-#else
-        if (inside[s]) {
-            amp_v4 v; v.x = ow[0]; v.y = ow[1]; v.z = ow[2]; v.w = ow[3];
-            *(amp_v4*)(p.out + tile_at[s]) = v;
-        }
-#endif
+        STORE_OUT_TILE(s, ow);
     }
+#endif
 
 #if VARIANT == 2
     // ---- 2x2 mean of the unrounded output, then the C -> 2C projection of the 16 pooled tokens ------------------------
@@ -937,10 +1061,10 @@ NR_CHANNEL_LOOP
         for (u32 r = 0; r < 2; ++r)
 #pragma unroll
             for (u32 j = 0; j < 4; ++j) {
-                u32 k0 = b2 ? o[1][j][r] : o[0][j][r];
-                u32 k1 = b2 ? o[3][j][r] : o[2][j][r];
-                const u32 s0 = b2 ? o[0][j][r] : o[1][j][r];
-                const u32 s1 = b2 ? o[2][j][r] : o[3][j][r];
+                u32 k0 = b2 ? OUT_ACC[1][j][r] : OUT_ACC[0][j][r];
+                u32 k1 = b2 ? OUT_ACC[3][j][r] : OUT_ACC[2][j][r];
+                const u32 s0 = b2 ? OUT_ACC[0][j][r] : OUT_ACC[1][j][r];
+                const u32 s1 = b2 ? OUT_ACC[2][j][r] : OUT_ACC[3][j][r];
                 k0 = amp_h2_add(k0, shfl_x(s0, 4));
                 k1 = amp_h2_add(k1, shfl_x(s1, 4));
                 const u32 a = amp_h2_add(b4 ? k1 : k0, shfl_x(b4 ? k0 : k1, 16));
@@ -949,9 +1073,13 @@ NR_CHANNEL_LOOP
         u32 pw[4];
         pack_a(pool, pw);
 #if !NR_SINGLE_WARP
+#if NR_ALIAS_SMEM
+        NR_TILE_BARRIER(); // Every warp has finished reading CTX before POOL reuses WIN.
+#endif
         sts(POOL + w * 512u + lane * 16u, pw);
 #endif
         NR_TILE_BARRIER();
+        const int x0 = p.sx + 8 * cta_x(), y0 = p.sy + 8 * cta_y();
         const int hH = (p.H + 1) >> 1, hW = (p.W + 1) >> 1, vr = (hH + 3) & ~3, vc = (hW + 3) & ~3;
         const int px = (x0 >> 1) + (int)((ci & 1u) * 2u + ((g >> 1) & 1u));
 NR_CHANNEL_LOOP
@@ -959,12 +1087,14 @@ NR_CHANNEL_LOOP
             const u32 sl0 = half ? 2u * NB + 2u * w : 2u * w;
             u32 racc[4][2];
             ZERO4x2(racc)
-NR_CHANNEL_LOOP
+NR_OUT_LOOP
             for (u32 kb = 0; kb < NB; ++kb) {
                 BF b[4];
                 bfrag2(rec + R_RESAMPLE + kb * (64u * C) + sl0 * 512u, lane, b);
 #if NR_SINGLE_WARP
                 const AF a = afrag4(pw);
+#elif NR_LDS_NH
+                const AF a = afrag_v(lds_nh(POOL + kb * 512u + lane * 16u));
 #else
                 const AF a = afrag_v(lds(POOL + kb * 512u + lane * 16u));
 #endif
@@ -1019,16 +1149,26 @@ NR_CHANNEL_LOOP
 #if PUBLISH
     if (p.oflags) {
         __syncthreads();
-        if (leader) amp_flag_publish(p.oflags + blockIdx.y * gridDim.x + blockIdx.x, 0);
+        if ((threadIdx.x | threadIdx.y) == 0u) amp_flag_publish(p.oflags + blockIdx.y * gridDim.x + blockIdx.x, 0);
     }
 #endif
 }
 
 #undef NR_SINGLE_WARP
 #undef NR_TILE_BARRIER
+#undef NR_ALIAS_SMEM
+#undef NR_LDS_NH
 #undef NR_MLP_LOOP
+#undef NR_EXP_LOOP
+#undef NR_CON_LOOP
+#undef NR_QKV_LOOP
+#undef NR_OUT_LOOP
 #undef NR_CHANNEL_LOOP
+#undef STORE_OUT_TILE
+#undef OUT_ACC
 #undef LOAD_WIN
 #undef STORE_WIN
+#ifdef LOAD_CTX
 #undef LOAD_CTX
 #undef STORE_CTX
+#endif

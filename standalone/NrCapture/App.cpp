@@ -182,7 +182,7 @@ void App::ReadControls() {
     }
     next.passes = std::clamp(next.passes, 1u, next.unlockPasses ? Settings::MaxPasses : 2u);
     SaveSettings(next);
-    { std::lock_guard lock(mutex); settings = next; }
+    { std::lock_guard lock(mutex); settings = next; settingsVersion.fetch_add(1, std::memory_order_release); }
 }
 std::wstring App::Chosen(int combo) {
     const auto index = SendMessageW(Control(combo), CB_GETCURSEL, 0, 0);
@@ -220,7 +220,7 @@ void App::PresetCommand(int id) {
         need(); Settings value; { std::lock_guard lock(mutex); value = settings; }
         value = LoadPreset(selected, value);
         SaveSettings(value);
-        { std::lock_guard lock(mutex); settings = value; }
+        { std::lock_guard lock(mutex); settings = value; settingsVersion.fetch_add(1, std::memory_order_release); }
         ShowSettings(); Say(std::format(L"Loaded preset \"{}\".", selected));
     } else if (id == PresetRename) {
         need(); valid(typed);
@@ -239,7 +239,7 @@ void App::StartCalibration() {
     ReadControls(); Settings value; { std::lock_guard lock(mutex); value = settings; }
     Calibration::Request request{LoadPreset(name, value), name, selectedPass,
         SendMessageW(Control(CalibrateSkin), BM_GETCHECK, 0, 0) == BST_CHECKED};
-    { std::lock_guard lock(mutex); calibrationRequest = std::move(request); calibrationCancel = false; calibrationResult.reset(); }
+    { std::lock_guard lock(mutex); calibrationRequest = std::move(request); calibrationCancel = false; calibrationResult.reset(); settingsVersion.fetch_add(1, std::memory_order_release); }
     EnableWindow(Control(CalibrateStart), FALSE); EnableWindow(Control(CalibrateCancel), TRUE);
     EnableWindow(Control(CalibrateSkin), FALSE);
     SetWindowTextW(Control(CalibrateNote), L"Calibrating...");
@@ -311,7 +311,7 @@ LRESULT App::Message(UINT m, WPARAM w, LPARAM l) {
             else if (id == Start) StartCapture();
             else if (id >= PresetLoad && id <= PresetDelete && event == BN_CLICKED) PresetCommand(id);
             else if (id == CalibrateStart && event == BN_CLICKED) StartCalibration();
-            else if (id == CalibrateCancel && event == BN_CLICKED) { std::lock_guard lock(mutex); calibrationCancel = true; }
+            else if (id == CalibrateCancel && event == BN_CLICKED) { std::lock_guard lock(mutex); calibrationCancel = true; settingsVersion.fetch_add(1, std::memory_order_release); }
             else if ((id == EditPass || id == ResolutionPass || id == FoveationPass || id == ShortcutPass) && event == CBN_SELCHANGE) {
                 const auto nextPass = (unsigned)SendMessageW(Control(id), CB_GETCURSEL, 0, 0);
                 try { ReadControls(); }

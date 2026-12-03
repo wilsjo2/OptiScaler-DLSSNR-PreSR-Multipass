@@ -175,9 +175,10 @@ void SteadyEdit(uint2 pixel)
     float weight = 0;
     if (gTransferStrength > 0) {
         float2 size = float2(gWidth, gHeight);
-        float2 previous = (pixel + 0.5 + SanitizeFinite3(float3(gMotion.Load(int3(pixel, 0)).xy, 0), 0).xy) / size;
+        float2 mv = SanitizeFinite3(float3(gMotion.Load(int3(pixel, 0)).xy, 0), 0).xy;
+        float2 previous = (pixel + 0.5 + mv) / size;
         if (all(previous >= 0) && all(previous <= 1)) {
-            float4 kept = SampleCatmullRom(gOriginal, previous, size);
+            float4 kept = all(mv == 0) ? gOriginal.Load(int3(pixel, 0)) : SampleCatmullRom(gOriginal, previous, size);
             kept.rgb = SanitizeFinite3(kept.rgb, edit);
             float3 gap = abs(kept.rgb - edit);
             float inputChange = abs(brightness - (isfinite(kept.a) ? kept.a : brightness));
@@ -193,6 +194,16 @@ void SteadyEdit(uint2 pixel)
 [numthreads(8, 8, 1)]
 void CaptureColour(uint3 id : SV_DispatchThreadID)
 {
+    if (gMode == 24) {
+        // Bounded in-place label rect: origin in (gGuideWidth, gGuideHeight), size in (gExposureSourceWidth, gExposureSourceHeight).
+        if (id.x >= gExposureSourceWidth || id.y >= gExposureSourceHeight) return;
+        uint2 pixel = id.xy + uint2(gGuideWidth, gGuideHeight);
+        if (pixel.x >= gWidth || pixel.y >= gHeight) return;
+        float4 base = gTarget[pixel];
+        float4 labelled = FpsLabel(pixel, ComparisonLabel(pixel, base));
+        if (any(labelled != base)) gTarget[pixel] = labelled;
+        return;
+    }
     if (id.x >= gWidth || id.y >= gHeight) return;
     if (gMode == 23) { SteadyEdit(id.xy); return; }
     if (gMode == 20) {

@@ -73,6 +73,7 @@ NR_INLINE int flag_load(const int* flag)
     return value;
 }
 NR_INLINE void flag_publish(int* flag, int value) { asm volatile("st.release.gpu.global.s32 [%0], %1;" :: "l"((u64)flag), "r"(value) : "memory"); }
+NR_INLINE void fence_acquire() { asm volatile("fence.acquire.gpu;" ::: "memory"); }
 NR_INLINE void nap() { asm volatile("nanosleep.u32 64;" ::: "memory"); }
 NR_INLINE void wait_at_least(const int* flag, int value, int& budget)
 {
@@ -398,7 +399,7 @@ extern "C" __global__ void __launch_bounds__(128, QKV_MINB) nr_vit4_qkv(QkvParam
         if (leader) {
             int budget = WAIT_BUDGET_NS;
             for (u32 c = 0; c < 4; ++c) wait_at_least(p.pflags + tile * 8u + 4u * zh + c, 0, budget);
-            __threadfence();
+            fence_acquire();
         }
         __syncthreads();
     }
@@ -431,7 +432,7 @@ extern "C" __global__ void __launch_bounds__(128, QKV_MINB) nr_vit4_qkv(QkvParam
             if (leader) {
                 int budget = WAIT_BUDGET_NS;
                 wait_at_least(p.pflags + tile * 8u + 4u * zh + c, 0, budget);
-                __threadfence();
+                fence_acquire();
             }
             __syncthreads();
         }
@@ -515,7 +516,7 @@ extern "C" __global__ void __launch_bounds__(128, QKV_MINB) nr_vit4_qkv(QkvParam
 #else
                 wait_at_least(p.counter + tile * 16u + cg, 0, budget);
 #endif
-                __threadfence();
+                fence_acquire();
             }
             __syncthreads();
             merged = true;
@@ -666,11 +667,36 @@ NR_INLINE void attention_body(const AttParams& p, u8 (*sm_kv)[4096 * ATT_SG])
             int budget = WAIT_BUDGET_NS;
             for (int tt = 0; tt < min(ATT_SG, T); ++tt) wait_at_least(p.pflags + tt * 16 + (head >> 1), 0, budget);
             for (int tt = 2 * (int)y; tt < min(2 * (int)y + 2, T); ++tt) wait_at_least(p.pflags + tt * 16 + (head >> 1), 0, budget);
-            __threadfence();
+            fence_acquire();
         }
         __syncthreads();
     }
     trace_mark(p.out, G, 1u);
+    const int NS = (KG + ATT_SG - 1) / ATT_SG;                  // stages of ATT_SG key groups
+    auto issue = [&](int s, u32 stage) {
+#pragma unroll
+        for (u32 r = 0; r < 2u * ATT_SG; ++r) {
+            const u32 c = tid + 128u * r, u = c >> 8, part = (c >> 5) & 7u, off = (c & 31u) * 16u;
+            const u32 i = (u32)s * ATT_SG + u;
+            u8* dst = &sm_kv[stage][u * 4096u + part * 512u + off];
+            const u32 kgrp = 4u * i + part;                     // K: 16-key groups 4 i .. 4 i + 3
+            const u32 vblk = 2u * i + ((part - 4u) >> 1), vsl = 2u * head + ((part - 4u) & 1u);
+            const bool inside = (int)i < KG && (part < 4u ? (int)kgrp < G : (int)(2u * vblk) < G);
+            if (inside) {
+                const u8* src = part < 4u ? p.k + (u64)kgrp * 16384u + head * 512u + off
+                                          : p.v + (u64)vblk * 32768u + vsl * 512u + off;
+                cp_async16(dst, src);
+            } else {
+                const V4 zero = {0u, 0u, 0u, 0u};
+                *(V4*)dst = zero;
+            }
+        }
+        cp_commit();
+    };
+    // Kick off K/V stages 0 & 1 before loading Q so cp.async overlaps with Q global loads
+    issue(0, 0u);
+    if (NS > 1) issue(1, 1u);
+
     // Q: A operands of the warp's four 16-query groups
     u32 QA[4][4];
     u32 QS[4];                                                  // QK4: scale words
@@ -696,30 +722,6 @@ NR_INLINE void attention_body(const AttParams& p, u8 (*sm_kv)[4096 * ATT_SG])
             QS[m] = scale_word(c, 0u, t, t & 1u) & 0xFFFFu;
         }
     }
-
-    const int NS = (KG + ATT_SG - 1) / ATT_SG;                  // stages of ATT_SG key groups
-    auto issue = [&](int s, u32 stage) {
-#pragma unroll
-        for (u32 r = 0; r < 2u * ATT_SG; ++r) {
-            const u32 c = tid + 128u * r, u = c >> 8, part = (c >> 5) & 7u, off = (c & 31u) * 16u;
-            const u32 i = (u32)s * ATT_SG + u;
-            u8* dst = &sm_kv[stage][u * 4096u + part * 512u + off];
-            const u32 kgrp = 4u * i + part;                     // K: 16-key groups 4 i .. 4 i + 3
-            const u32 vblk = 2u * i + ((part - 4u) >> 1), vsl = 2u * head + ((part - 4u) & 1u);
-            const bool inside = (int)i < KG && (part < 4u ? (int)kgrp < G : (int)(2u * vblk) < G);
-            if (inside) {
-                const u8* src = part < 4u ? p.k + (u64)kgrp * 16384u + head * 512u + off
-                                          : p.v + (u64)vblk * 32768u + vsl * 512u + off;
-                cp_async16(dst, src);
-            } else {
-                const V4 zero = {0u, 0u, 0u, 0u};
-                *(V4*)dst = zero;
-            }
-        }
-        cp_commit();
-    };
-    issue(0, 0u);
-    if (NS > 1) issue(1, 1u);
 
     u32 den[2];                                                 // f16 pair (both halves equal) of row (set, t)
     den[0] = den[1] = 0u;
@@ -926,13 +928,16 @@ NR_INLINE void attention_body(const AttParams& p, u8 (*sm_kv)[4096 * ATT_SG])
         __syncthreads();                                        // everybody is done with this stage
         if (s + 2 < NS) {
             if (p.pflags) {
-                if (leader) {                                   // the tiles of stage s + 2
-                    int budget = WAIT_BUDGET_NS;
-                    const int i0 = (s + 2) * ATT_SG, i1 = min(KG, i0 + ATT_SG);
-                    for (int tt = i0 >> 1; tt <= (i1 - 1) >> 1; ++tt) wait_at_least(p.pflags + tt * 16 + (head >> 1), 0, budget);
-                    __threadfence();
+                const int i0 = (s + 2) * ATT_SG, i1 = min(KG, i0 + ATT_SG);
+                const int t0 = max(i0 >> 1, ((i0 - 1) >> 1) + 1), t1 = (i1 - 1) >> 1;
+                if (t0 <= t1) {
+                    if (leader) {                               // the tiles of stage s + 2
+                        int budget = WAIT_BUDGET_NS;
+                        for (int tt = t0; tt <= t1; ++tt) wait_at_least(p.pflags + tt * 16 + (head >> 1), 0, budget);
+                        fence_acquire();
+                    }
+                    __syncthreads();
                 }
-                __syncthreads();
             }
             issue(s + 2, stage);
         }
@@ -1094,7 +1099,7 @@ extern "C" __global__ void __launch_bounds__(128, PROJ_MINB) nr_vit4_projection(
                         int budget = WAIT_BUDGET_NS;
                         wait_at_least(p.pflags + tile * 32u + 8u * zz + 2u * ks, 0, budget);
                         wait_at_least(p.pflags + tile * 32u + 8u * zz + 2u * ks + 1u, 0, budget);
-                        __threadfence();
+                        fence_acquire();
                     }
                     __syncthreads();
                 }
@@ -1147,7 +1152,7 @@ extern "C" __global__ void __launch_bounds__(128, PROJ_MINB) nr_vit4_projection(
             if (leader) {
                 int budget = WAIT_BUDGET_NS;
                 wait_at_least(p.counter + tile * 8u + cg, 0, budget);
-                __threadfence();
+                fence_acquire();
             }
             __syncthreads();
         }
@@ -1241,7 +1246,7 @@ extern "C" __global__ void __launch_bounds__(128, PROJ_MINB) nr_vit4_projection(
         if (leader) {
             int budget = WAIT_BUDGET_NS;
             for (u32 i = 0; i < 8u; ++i) wait_at_least(p.pflags + tile * 32u + 8u * z + i, 0, budget);
-            __threadfence();
+            fence_acquire();
         }
         __syncthreads();
     }
@@ -1298,7 +1303,7 @@ extern "C" __global__ void __launch_bounds__(128, PROJ_MINB) nr_vit4_projection(
                 int budget = WAIT_BUDGET_NS;
                 wait_at_least(p.pflags + tile * 32u + 8u * z + 2u * ks, 0, budget);
                 wait_at_least(p.pflags + tile * 32u + 8u * z + 2u * ks + 1u, 0, budget);
-                __threadfence();
+                fence_acquire();
             }
             __syncthreads();
         }
@@ -1380,7 +1385,7 @@ extern "C" __global__ void __launch_bounds__(128, PROJ_MINB) nr_vit4_projection(
             if (leader) {                                       // (timing stage 3: no wait, wrong sums)
                 int budget = WAIT_BUDGET_NS;
                 wait_at_least(p.counter + tile * 8u + cg, (int)z - 1, budget);
-                __threadfence();
+                fence_acquire();
             }
             __syncthreads();
             merged = true;

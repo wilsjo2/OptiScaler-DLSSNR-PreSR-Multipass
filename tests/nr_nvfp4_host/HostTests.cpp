@@ -37,8 +37,10 @@ struct Layer
     bool defaultIncomplete = false;
     std::string missing;
     unsigned released = 0;
+    mutable unsigned completeChecks = 0;
     bool Complete(unsigned asked, std::string* file) const
     {
+        ++completeChecks;
         const bool complete = asked == ~0u ? !defaultIncomplete : asked != incomplete;
         if (!complete && file)
             *file = missing;
@@ -55,6 +57,7 @@ struct Fp8
     bool faultNext = false; // the next evaluation with a set does not match
     bool failUpload = false;
     unsigned released = 0;
+    unsigned completeChecks = 0;
 } fp8;
 std::vector<std::string> log;
 unsigned long long retiredTicket = 0, freedTicket = 0;
@@ -163,6 +166,7 @@ void UseSet(unsigned set, ID3D12GraphicsCommandList*) {
 }
 bool SetComplete(unsigned set, std::string* missing)
 {
+    ++Mock::fp8.completeChecks;
     const bool complete = Mock::fp8.enabled && set && set != Mock::fp8.missingSet;
     if (!complete && missing)
         *missing = "fp8/fp8_set" + std::to_string(set) + ".txt and .bin";
@@ -200,7 +204,8 @@ std::unique_ptr<Host> Host::Create(ID3D12Device*, const Options& options, unsign
 {
     CHECK(options.callerTracksGpuLifetime);
     if (Mock::host.failCreate)
-        throw std::runtime_error("int8_set" + std::to_string(set) + ".bin is missing. Nothing was shown.");
+        throw std::runtime_error((options.recordsName.empty() ? "int8_set" : options.recordsName) +
+                                 std::to_string(set) + ".bin is missing. Nothing was shown.");
     ++Mock::host.created;
     Mock::host.set = set;
     Mock::host.folder = options.records;
@@ -229,6 +234,14 @@ Options Int8Options(const std::filesystem::path& folder)
     options.recordsName = "int8_set";
     return options;
 }
+Options Fp8Options(const std::filesystem::path& folder)
+{
+    Options options;
+    options.enabled = true;
+    options.records = folder;
+    options.recordsName = "fp8_set";
+    return options;
+}
 void ReleaseDevice(ID3D12Device*) { ++Mock::host.released; }
 void SetLog(void (*)(const char*)) {}
 void SetDriverQuery(void* query) { Mock::host.query = query; }
@@ -245,7 +258,7 @@ bool Pass(unsigned preset, unsigned long long swinFaults = 0, unsigned long long
         EndEvaluation(nullptr);
         return OursRan(whole);
     }
-    if (preset == ModelANvfp4 || IsPassInOne(preset))
+    if (UsesNativeHost(preset))
         RunHost(CreateHost(nullptr, preset, 640, 360, L"assets"), nullptr, {});
     Mock::Evaluate(swinFaults, netFaults, ffnFaults, preset == ModelANvfp4 || IsPassInOne(preset));
     EndEvaluation(nullptr);
@@ -288,8 +301,11 @@ int main()
 
     // Finding 4: a weight file of the model missing in any one layer. Nothing is run in its place (every layer is
     // paused for that evaluation), the pass is refused at once, and the reason names the file.
+    unsigned missingCase = 0;
     for (Mock::Layer* layer : { &Mock::swin, &Mock::net, &Mock::ffn })
     {
+        // Reload assets before mutating the mock's on-disk completeness so cached checks from earlier passes are cleared.
+        Configure(true, L"assets-missing-" + std::to_wstring(++missingCase));
         layer->incomplete = 13;
         layer->missing = layer == &Mock::swin ? "swin4/swin4_set13.*"
                          : layer == &Mock::net ? "vit4/vit4_set13.bin"
@@ -307,12 +323,36 @@ int main()
         CHECK(Pass(ModelTwoDouble) && Problem().empty());
     }
     // ... and the same for the base model's own (trained) weights.
+    Configure(true, L"assets-missing-default");
     Mock::ffn.defaultIncomplete = true;
     Mock::ffn.missing = "modelA/ffn_v2_trained.bin";
     CHECK(!Pass(ModelANvfp4) && Contains(Problem(), "modelA/ffn_v2_trained.bin"));
     CHECK(Pass(ModelTwoDouble));
     Mock::ffn.defaultIncomplete = false;
     CHECK(Pass(ModelANvfp4) && Problem().empty());
+
+    // SetComplete caching: once a set is verified complete for the current assets folder, repeated evaluations
+    // (including alternating comparison presets) reuse the cached result; reloading assets invalidates it.
+    {
+        Configure(true, L"assets-cache-check");
+        const auto checksBefore = Mock::swin.completeChecks + Mock::net.completeChecks + Mock::ffn.completeChecks;
+        CHECK(Pass(ModelANvfp4) && Pass(ModelTwoDouble4k));
+        const auto checksAfterFirst = Mock::swin.completeChecks + Mock::net.completeChecks + Mock::ffn.completeChecks;
+        CHECK(checksAfterFirst == checksBefore + 6);
+        CHECK(Pass(ModelANvfp4) && Pass(ModelTwoDouble4k) && Pass(ModelANvfp4));
+        CHECK(Mock::swin.completeChecks + Mock::net.completeChecks + Mock::ffn.completeChecks == checksAfterFirst);
+        // FP8 SetComplete cache: hit on repeat, miss on failure and after Configure reload.
+        const auto fp8Before = Mock::fp8.completeChecks;
+        CHECK(Fp8SetupProblem(ModelFp8Double).empty());
+        CHECK(Mock::fp8.completeChecks == fp8Before + 1);
+        CHECK(Fp8SetupProblem(ModelFp8Double).empty());
+        CHECK(Mock::fp8.completeChecks == fp8Before + 1);
+        Configure(true, L"assets");
+        CHECK(Pass(ModelANvfp4));
+        CHECK(Mock::swin.completeChecks + Mock::net.completeChecks + Mock::ffn.completeChecks == checksAfterFirst + 3);
+        CHECK(Fp8SetupProblem(ModelFp8Double).empty());
+        CHECK(Mock::fp8.completeChecks == fp8Before + 2);
+    }
 
     // Finding 5: our kernels ran (every layer's work went up) but a launch was left to the runtime's kernel and
     // weights, or ran with another set's weights. The evaluation is a mix of two models and is refused.
@@ -330,40 +370,45 @@ int main()
     Mock::swin.faults += 5;
     CHECK(Pass(ModelTwoDouble) && Running() && Problem().empty());
 
-    // The FP8 models: their own set each, no 4-bit kernel in their passes, the set released after the evaluation.
+    // The FP8 models run on the own pass host (NrHost::Fp8Options): their own set each, no 4-bit kernel or NrFp8 hook
+    // in their passes, and the pass is judged by whether the host ran.
     CHECK(Mock::fp8.enabled);
+    CHECK(UsesNativeHost(ModelFp8Double4k) && UsesNativeHost(ModelFp8Triple4k));
     {
         const auto work = Mock::swin.work + Mock::net.work + Mock::ffn.work;
-        CHECK(Pass(ModelFp8Double) && Mock::fp8.used == 1 && Running() && Problem().empty());
-        CHECK(Pass(ModelFp8Triple) && Mock::fp8.used == 2);
-        CHECK(Pass(ModelFp8Double2) && Mock::fp8.used == 3);
-        CHECK(Pass(ModelFp8Double4k) && Mock::fp8.used == 5);
-        CHECK(Pass(ModelFp8Triple4k) && Mock::fp8.used == 6);
-        CHECK(Pass(ModelFp8Triple2) && Mock::fp8.used == 4);
-        CHECK(Mock::swin.work + Mock::net.work + Mock::ffn.work == work && AllPaused() && Mock::fp8.set == 0);
+        const auto fp8Dir = std::filesystem::path(L"assets") / L"fp8";
+        CHECK(Pass(ModelFp8Double) && Mock::host.set == 1 && Mock::host.recordsName == "fp8_set" &&
+              Mock::host.folder == fp8Dir && Running() && Problem().empty());
+        CHECK(Pass(ModelFp8Triple) && Mock::host.set == 2 && Mock::host.recordsName == "fp8_set");
+        CHECK(Pass(ModelFp8Double2) && Mock::host.set == 3 && Mock::host.recordsName == "fp8_set");
+        CHECK(Pass(ModelFp8Double4k) && Mock::host.set == 5 && Mock::host.recordsName == "fp8_set");
+        CHECK(Pass(ModelFp8Triple4k) && Mock::host.set == 6 && Mock::host.recordsName == "fp8_set");
+        CHECK(Pass(ModelFp8Triple2) && Mock::host.set == 4 && Mock::host.recordsName == "fp8_set");
+        CHECK(Mock::swin.work + Mock::net.work + Mock::ffn.work == work && AllPaused() && Mock::fp8.set == 0 &&
+              Mock::fp8.used == 0);
     }
     // ... and a 4-bit pass after them runs its kernels without the FP8 records.
-    CHECK(Pass(ModelTwoDouble) && Mock::fp8.used == 4 && Mock::swin.set == 13);
+    CHECK(Pass(ModelTwoDouble) && Mock::fp8.used == 0 && Mock::swin.set == 13);
     // Numbers between and beyond the models are refused, never run as another model.
     CHECK(!Pass(14) && !Pass(29) && IsKnown(24) && !IsKnown(29));
-    // An FP8 evaluation that did not run wholly on our records is refused at once, with its reason.
-    Mock::fp8.faultNext = true;
-    CHECK(!Pass(ModelFp8Double) && !Running() && Contains(Problem(), "launch 57"));
-    CHECK(Pass(ModelFp8Double) && Problem().empty());
-    // An evaluation the FP8 layer never saw (no cc_cb_clear reached it) is refused too.
-    BeginEvaluation(ModelFp8Triple, nullptr);
+    // An FP8 evaluation that did not run on the own pass host is refused at once, with its reason.
+    Mock::host.failRun = true;
+    CHECK(!Pass(ModelFp8Double4k) && !Running() && Contains(Problem(), "FP8") && Contains(Problem(), "launched"));
+    Mock::host.failRun = false;
+    CHECK(Pass(ModelFp8Double4k) && Problem().empty());
+    // An FP8 pass where the host was never called is refused too.
+    BeginEvaluation(ModelFp8Triple4k, nullptr);
     EndEvaluation(nullptr);
-    CHECK(!OursRan(true) && Contains(Problem(), "did not see"));
-    // A missing set: nothing of ours is asked for, the pass is refused, the reason names the files.
+    CHECK(!OursRan(true) && Contains(Problem(), "FP8"));
+    // A missing FP8 set on the own pass host: CreateHost fails, the pass is refused, and the reason names the file.
+    Mock::host.failCreate = true;
+    CHECK(!Pass(ModelFp8Double4k) && Contains(Problem(), "fp8_set5"));
+    Mock::host.failCreate = false;
+    CHECK(Pass(ModelFp8Double4k) && Problem().empty());
+    // Fp8SetupProblem still reports missing legacy NrFp8 sets if queried directly.
     Mock::fp8.missingSet = 2;
     CHECK(Contains(Fp8SetupProblem(ModelFp8Triple), "fp8_set2") && Fp8SetupProblem(ModelFp8Double).empty());
-    CHECK(!Pass(ModelFp8Triple) && Contains(Problem(), "fp8/fp8_set2"));
-    CHECK(Pass(ModelFp8Double));
     Mock::fp8.missingSet = 0;
-    Mock::fp8.failUpload = true;
-    CHECK(!BeginEvaluation(ModelFp8Double, nullptr));
-    CHECK(!OursRan(true) && Contains(Problem(), "weight upload failed") && Mock::fp8.set == 0);
-    Mock::fp8.failUpload = false;
 
     // A model number this build does not have is refused, never run as another model.
     CHECK(!Pass(9) && Contains(Problem(), "removed from this build"));
@@ -377,11 +422,11 @@ int main()
     CHECK(Mock::swin.released == 1 && Mock::net.released == 1 && Mock::ffn.released == 1 && Mock::fp8.released == 1 && !Running());
     CHECK(Pass(ModelANvfp4)); // loads again on demand: still switched on
 
-    // FP8 sets that cannot be loaded: the FP8 passes are refused, the 4-bit ones still run (a new asset folder reloads).
+    // Legacy NrFp8 hook failing to load does not prevent hosted FP8 or 4-bit passes from running.
     Mock::fp8.failEnable = true;
     Mock::fp8.enabled = false;
     Configure(true, L"other-assets");
-    CHECK(!Pass(ModelFp8Double) && Contains(Problem(), "FP8 models"));
+    CHECK(Pass(ModelFp8Double4k) && Problem().empty());
     CHECK(Pass(ModelTwoTriple));
 
     // The INT8 models run on the own pass host: no layer takes part, and the pass is judged by whether the host ran.

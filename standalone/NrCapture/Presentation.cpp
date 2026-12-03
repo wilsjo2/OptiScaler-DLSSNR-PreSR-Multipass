@@ -36,11 +36,18 @@ Presentation::Presentation(Gpu& g, CaptureSource captureSource, HWND controlWind
 }
 Presentation::~Presentation() {
     try { Hide(); } catch (const std::exception& e) { Log(e.what()); }
+    for (auto& b : backbuffers) b.Reset();
     swapchain.Reset(); if (window) DestroyWindow(window);
+}
+void Presentation::CacheBackbuffers(UINT count) {
+    for (auto& b : backbuffers) b.Reset();
+    for (UINT i = 0; i < count && i < backbuffers.size(); ++i)
+        Check(swapchain->GetBuffer(i, IID_PPV_ARGS(&backbuffers[i])), "Cache output backbuffer");
 }
 void Presentation::Hide() {
     if (fg) { fg->Quiesce(swapchain.Get()); fgOutput->Reset(); }
     if (window && IsWindowVisible(window)) ShowWindow(window, SW_HIDE);
+    cachedVisible = false; cachedAfter = nullptr; directTarget = nullptr;
 }
 void Presentation::RefreshVisibility() {
     if (!Active()) { Hide(); return; }
@@ -51,6 +58,7 @@ void Presentation::RefreshVisibility() {
     if (bounds.left != previous.left || bounds.top != previous.top) {
         if (fg) fg->Quiesce(swapchain.Get());
         SetWindowPos(window, nullptr, bounds.left, bounds.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        cachedBounds = bounds;
     }
     Order();
 }
@@ -61,25 +69,35 @@ bool Presentation::Active() const {
 void Presentation::Order() {
     // Topmost over a focused source. While our controls have focus the output sits directly above the
     // source window (screen mode: directly below the controls), so whatever covers the source covers it too.
+    const bool controlsFocused = ControlsFocused();
     HWND after = HWND_TOPMOST;
-    if (ControlsFocused()) {
+    if (controlsFocused) {
         after = source.window ? GetWindow(source.window, GW_HWNDPREV) : controls;
-        if (source.window ? after == window : GetWindow(controls, GW_HWNDNEXT) == window) return;
+        if (source.window ? after == window : GetWindow(controls, GW_HWNDNEXT) == window) {
+            cachedAfter = after; cachedControlsFocused = true; return;
+        }
         if (!after) after = HWND_TOP;
-    } else if ((fg || flipWindow) && (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST)) return;
-    // The overlay surface is raised every frame, as before. FG and the flip window leave the HWND alone unless it must move.
+    } else if (GetWindowLongPtrW(window, GWL_EXSTYLE) & WS_EX_TOPMOST) {
+        if (fg || flipWindow || (cachedVisible && cachedAfter == HWND_TOPMOST && !cachedControlsFocused)) return;
+    }
     if (fg) fg->Quiesce(swapchain.Get());
     SetWindowPos(window, after, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    cachedAfter = after; cachedControlsFocused = controlsFocused;
 }
 bool Presentation::Hdr() const {
     const HMONITOR monitor = source.Monitor();
+    const ULONGLONG now = GetTickCount64();
+    if (monitor == hdrMonitor && now - hdrQueriedAt < 1000) return cachedHdr;
+    bool isHdr = false;
     for (UINT i = 0; ; ++i) {
         ComPtr<IDXGIOutput> output; if (gpu.adapter->EnumOutputs(i, &output) == DXGI_ERROR_NOT_FOUND) break;
         ComPtr<IDXGIOutput6> extended; if (FAILED(output.As(&extended))) continue;
-        DXGI_OUTPUT_DESC1 d{}; if (SUCCEEDED(extended->GetDesc1(&d)) && d.Monitor == monitor)
-            return d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
+        DXGI_OUTPUT_DESC1 d{}; if (SUCCEEDED(extended->GetDesc1(&d)) && d.Monitor == monitor) {
+            isHdr = d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020; break;
+        }
     }
-    return false;
+    hdrMonitor = monitor; hdrQueriedAt = now; cachedHdr = isHdr;
+    return isHdr;
 }
 float Presentation::WhitePoint(bool hdr) {
     if (!hdr) { whiteMonitor = nullptr; return 1.0f; }
@@ -96,10 +114,13 @@ void Presentation::Resize(UINT w, UINT h) {
     if (width == w && height == h && (!fg || hdr == outputHdr)) return;
     Hide();
     if (!gpu.Drain()) throw std::runtime_error("GPU timeout while resizing presentation.");
+    for (auto& b : backbuffers) b.Reset();
+    directTarget = nullptr;
     if (fg) {
         fg->Disable();
         outputHdr = hdr;
         fgOutput->Resize(w, h, hdr);
+        uavBackbuffer = false;
         if (swapchain) Check(swapchain->ResizeBuffers(3, w, h, fgOutput->Format(), swapFlags), "Resize FG output");
         else {
             BOOL tearing = FALSE; ComPtr<IDXGIFactory5> factory;
@@ -116,6 +137,7 @@ void Presentation::Resize(UINT w, UINT h) {
         UINT support = 0; Check(swapchain->CheckColorSpaceSupport(space, &support), "FG colour space support");
         if (!(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) throw std::runtime_error("FG output colour space is unavailable.");
         Check(swapchain->SetColorSpace1(space), "FG output colour space");
+        CacheBackbuffers(3);
         width = w; height = h; return;
     }
     if (swapchain) Check(swapchain->ResizeBuffers(2, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -124,11 +146,16 @@ void Presentation::Resize(UINT w, UINT h) {
         // Settings::presentMode 1: a flip-model swapchain on the output window itself, as a game has, so that the
         // driver's Smooth Motion can take its presents. scRGB like the overlay surface; at most one frame queued.
         DXGI_SWAP_CHAIN_DESC1 d{}; d.Width = w; d.Height = h; d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        d.SampleDesc.Count = 1; d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; d.BufferCount = 2;
+        d.SampleDesc.Count = 1; d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_UNORDERED_ACCESS; d.BufferCount = 2;
         d.Scaling = DXGI_SCALING_STRETCH; d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         d.AlphaMode = DXGI_ALPHA_MODE_IGNORE; d.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
         ComPtr<IDXGISwapChain1> chain;
-        Check(gpu.factory->CreateSwapChainForHwnd(gpu.queue.Get(), window, &d, nullptr, nullptr, &chain), "Flip window swapchain");
+        if (SUCCEEDED(gpu.factory->CreateSwapChainForHwnd(gpu.queue.Get(), window, &d, nullptr, nullptr, &chain))) {
+            uavBackbuffer = true;
+        } else {
+            d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; uavBackbuffer = false;
+            Check(gpu.factory->CreateSwapChainForHwnd(gpu.queue.Get(), window, &d, nullptr, nullptr, &chain), "Flip window swapchain");
+        }
         gpu.factory->MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
         Check(chain.As(&swapchain), "Flip window swapchain3");
         ComPtr<IDXGISwapChain2> pacing; Check(chain.As(&pacing), "Flip window pacing");
@@ -136,12 +163,17 @@ void Presentation::Resize(UINT w, UINT h) {
         latencyWait = pacing->GetFrameLatencyWaitableObject();
     } else {
         DXGI_SWAP_CHAIN_DESC1 d{}; d.Width = w; d.Height = h; d.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        d.SampleDesc.Count = 1; d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; d.BufferCount = 2;
+        d.SampleDesc.Count = 1; d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_UNORDERED_ACCESS; d.BufferCount = 2;
         d.Scaling = DXGI_SCALING_STRETCH; d.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
         d.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
         d.Flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
         ComPtr<IDXGISwapChain1> chain;
-        Check(gpu.factory->CreateSwapChainForComposition(gpu.queue.Get(), &d, nullptr, &chain), "Output swapchain");
+        if (SUCCEEDED(gpu.factory->CreateSwapChainForComposition(gpu.queue.Get(), &d, nullptr, &chain))) {
+            uavBackbuffer = true;
+        } else {
+            d.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT; uavBackbuffer = false;
+            Check(gpu.factory->CreateSwapChainForComposition(gpu.queue.Get(), &d, nullptr, &chain), "Output swapchain");
+        }
         Check(chain.As(&swapchain), "Output swapchain3");
         ComPtr<IDXGISwapChain2> pacing; Check(chain.As(&pacing), "Presentation pacing");
         Check(pacing->SetMaximumFrameLatency(1), "Bound presentation latency");
@@ -151,6 +183,7 @@ void Presentation::Resize(UINT w, UINT h) {
     Check(swapchain->CheckColorSpaceSupport(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709, &support), "scRGB support");
     if (!(support & DXGI_SWAP_CHAIN_COLOR_SPACE_SUPPORT_FLAG_PRESENT)) throw std::runtime_error("scRGB presentation is unavailable.");
     Check(swapchain->SetColorSpace1(DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709), "scRGB output");
+    CacheBackbuffers(2);
     width = w; height = h;
 }
 void Presentation::BeginFrame(unsigned targetFps) {
@@ -165,6 +198,7 @@ void Presentation::BeginFrame(unsigned targetFps) {
             Check(SetWindowPos(window, nullptr, bounds.left, bounds.top,
                 bounds.right - bounds.left, bounds.bottom - bounds.top, SWP_NOZORDER | SWP_NOACTIVATE) ? S_OK :
                 HRESULT_FROM_WIN32(GetLastError()), "Position output window");
+            cachedBounds = bounds;
         }
     }
     if (fg) {
@@ -174,19 +208,49 @@ void Presentation::BeginFrame(unsigned targetFps) {
         fg->BeginFrame(float(targetFps));
     }
 }
+ID3D12Resource* Presentation::PrepareDirectOutput() {
+    directTarget = nullptr;
+    if (fg || !uavBackbuffer || !swapchain) return nullptr;
+    const UINT index = swapchain->GetCurrentBackBufferIndex();
+    auto* buffer = index < backbuffers.size() ? backbuffers[index].Get() : nullptr;
+    if (!buffer) return nullptr;
+    Barrier(gpu.commands.Get(), buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    directTarget = buffer;
+    return buffer;
+}
 void Presentation::Copy(ID3D12Resource* output, bool reset, ID3D12Resource* sceneMotion) {
+    if (directTarget) {
+        auto* buffer = directTarget;
+        directTarget = nullptr;
+        if (output == buffer) {
+            Barrier(gpu.commands.Get(), buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PRESENT);
+            return;
+        }
+        // Fallback when Processor did not write directly into directTarget (e.g. HDR tuning or foveation preview).
+        Barrier(gpu.commands.Get(), buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+        gpu.commands->CopyResource(buffer, output);
+        Barrier(gpu.commands.Get(), buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+        return;
+    }
     if (fg) {
         const bool cut = fgOutput->Run(output, reset, sceneMotion);
         output = fgOutput->Colour();
         fg->Tag(output, fgOutput->Depth(), fgOutput->Vectors(), cut);
         Barrier(gpu.commands.Get(), output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
     }
-    ComPtr<ID3D12Resource> buffer;
-    Check(swapchain->GetBuffer(swapchain->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&buffer)), "Output backbuffer");
-    Barrier(gpu.commands.Get(), buffer.Get(), D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
-    gpu.commands->CopyResource(buffer.Get(), output);
-    Barrier(gpu.commands.Get(), buffer.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
-    if (fg) Barrier(gpu.commands.Get(), output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    const UINT index = swapchain->GetCurrentBackBufferIndex();
+    ComPtr<ID3D12Resource> fallback;
+    ID3D12Resource* buffer = index < backbuffers.size() ? backbuffers[index].Get() : nullptr;
+    if (!buffer) {
+        Check(swapchain->GetBuffer(index, IID_PPV_ARGS(&fallback)), "Output backbuffer");
+        buffer = fallback.Get();
+    }
+    Barrier(gpu.commands.Get(), buffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
+    gpu.commands->CopyResource(buffer, output);
+    BarrierBatch post;
+    post.Transition(buffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+    if (fg) post.Transition(output, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    post.Flush(gpu.commands.Get());
 }
 void Presentation::Present() {
     if (fg) fg->BeforePresent();
@@ -201,11 +265,15 @@ void Presentation::Present() {
         (UINT)(bounds.bottom - bounds.top) != height) { Hide(); return; }
     if (!fg && !flipWindow) {
         Order();
-        SetWindowPos(window, nullptr, bounds.left, bounds.top, (int)width, (int)height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-    } else if (!IsWindowVisible(window)) {
+        if (!cachedVisible || !EqualRect(&bounds, &cachedBounds)) {
+            SetWindowPos(window, nullptr, bounds.left, bounds.top, (int)width, (int)height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            cachedVisible = true; cachedBounds = bounds;
+        }
+    } else if (!cachedVisible || !IsWindowVisible(window)) {
         if (fg) fg->Quiesce(swapchain.Get());
         Order();
         SetWindowPos(window, nullptr, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        cachedVisible = true; cachedBounds = bounds;
     }
 }
 }

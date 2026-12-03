@@ -43,12 +43,11 @@ struct VkState
     VkEvent creationReady = VK_NULL_HANDLE;
     bool creationPending = false;
 
-    // What the model writes, the proxy it is shown, and the frame as the upscaler left it.
+    // What the model writes and the proxy it is shown (immutable colour is bound directly as original).
     ImageVk output;
     ImageVk scratch;
     ImageVk passClamp;
     ImageVk proxy;
-    ImageVk keep;
     ImageVk exposureMeter;
     ImageVk exposure;
     bool beforeSr = false;
@@ -85,6 +84,9 @@ struct VkState
     uint32_t spatialMotionWidth = 0, spatialMotionHeight = 0;
     bool spatialDisabled = false;
     bool spatialRan = false;
+    bool spatialStatusValid = false;
+    bool spatialStatusDisabled = false;
+    Spatial::Layout spatialStatusLayout;
     std::string spatialStatus;
 
     // Supersampling (working scale > 1): the model runs above native, superUp enlarges the proxy to
@@ -149,6 +151,7 @@ struct ModelVk::Impl
     void Fail(const char* why);
     bool CreateImage(ImageVk& img, uint32_t width, uint32_t height, VkFormat format);
     void Transition(VkCommandBuffer cmd, ImageVk& img, VkImageLayout to);
+    void TransitionBatch(VkCommandBuffer cmd, std::initializer_list<std::pair<ImageVk*, VkImageLayout>> items);
     void TransitionForeign(VkCommandBuffer cmd, VkImage image, VkImageSubresourceRange range, VkImageLayout from,
                            VkImageLayout to);
     bool InitDriver(VkInstance instance, VkPhysicalDevice physicalDevice, VkDevice device);
@@ -167,9 +170,10 @@ struct ModelVk::Impl
     bool PrepareIndependent(uint32_t width, uint32_t height, unsigned int passes,
                             const DlssNrFrameInfo_Vk& frame, const Config& config);
     void ReleaseIndependent();
-    bool EvaluateIndependent(VkCommandBuffer cmdBuffer, const VkImageInfo& depth, const VkImageInfo& motion,
-                             const VkImageInfo& target, const DlssNrFrameInfo_Vk& frame, const Config& config,
-                             const DlssNrConstants& encode, VkImageView exposure);
+    bool EvaluateIndependent(VkCommandBuffer cmdBuffer, const VkImageInfo& colourInfo, VkImageLayout inputLayout,
+                             const VkImageInfo& depth, const VkImageInfo& motion, const VkImageInfo& target,
+                             const DlssNrFrameInfo_Vk& frame, const Config& config, const DlssNrConstants& encode,
+                             VkImageView exposure, VkImageLayout exposureLayout);
     bool Evaluate(VkCommandBuffer cmdBuffer, const VkImageInfo& colourInfo, const VkImageInfo& depthInfo,
                   const VkImageInfo& motionInfo, const VkImageInfo& target, const DlssNrFrameInfo_Vk& frame,
                   VkInstance instance, VkPhysicalDevice physicalDevice, VkDevice device, VkImageLayout inputLayout,

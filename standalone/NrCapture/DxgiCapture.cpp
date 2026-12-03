@@ -40,8 +40,11 @@ public:
         Check(resource.As(&frame.texture), "Desktop capture texture");
         D3D11_TEXTURE2D_DESC desc{}; frame.texture->GetDesc(&desc);
         frame.crop = {0, 0, 0, desc.Width, desc.Height, 1}; frame.rotation = rotation;
-        LARGE_INTEGER frequency{}; QueryPerformanceFrequency(&frequency);
-        frame.timestamp = info.LastPresentTime.QuadPart * 1000.0 / frequency.QuadPart;
+        static const double msPerTick = [] {
+            LARGE_INTEGER frequency{}; QueryPerformanceFrequency(&frequency);
+            return 1000.0 / frequency.QuadPart;
+        }();
+        frame.timestamp = info.LastPresentTime.QuadPart * msPerTick;
         return true;
     }
 };

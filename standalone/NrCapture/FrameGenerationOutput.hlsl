@@ -1,8 +1,7 @@
 Texture2D<float4> Input : register(t0);
 Texture2D<float2> SceneMotion : register(t1);
 RWTexture2D<float4> Colour : register(u0);
-RWTexture2D<float> Depth : register(u1);
-RWTexture2D<float2> Vectors : register(u2);
+RWTexture2D<float2> Vectors : register(u1);
 SamplerState LinearClamp : register(s0);
 cbuffer Params : register(b0) { uint Width, Height, Hdr, MotionWidth, MotionHeight; };
 float3 Pq(float3 value) {
@@ -26,7 +25,6 @@ void Encode(uint3 id : SV_DispatchThreadID) {
                        value.b <= .0031308 ? value.b * 12.92 : high.b);
     }
     Colour[id.xy] = float4(value, 1);
-    Depth[id.xy] = 0.5; // Explicitly synthetic planar depth; no engine/camera data is available.
     // NR's scene motion at another size: resample it and convert its pixel units to output pixels.
     if (MotionWidth)
         Vectors[id.xy] = SceneMotion.SampleLevel(LinearClamp, (id.xy + 0.5) / float2(Width, Height), 0) *

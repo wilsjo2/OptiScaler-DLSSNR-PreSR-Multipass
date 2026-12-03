@@ -29,12 +29,15 @@ Spatial::Spatial(Gpu& g) : gpu(g) {
     create(SpatialPreview, sizeof(SpatialPreview), preview);
     D3D12_DESCRIPTOR_HEAP_DESC desc{};
     desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-    desc.NumDescriptors = 4 * 5; desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    desc.NumDescriptors = 4 * 5 * Gpu::kFramesInFlight; desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     Check(gpu.device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(&heap)), "Spatial descriptors");
     stride = gpu.device->GetDescriptorHandleIncrementSize(desc.Type);
-    constants = gpu.Buffer(4 * sizeof(DlssNr::Spatial::Constants), D3D12_HEAP_TYPE_UPLOAD);
+    constants = gpu.Buffer(4 * sizeof(DlssNr::Spatial::Constants) * Gpu::kFramesInFlight, D3D12_HEAP_TYPE_UPLOAD);
+    void* mapped = nullptr; Check(constants->Map(0, nullptr, &mapped), "Spatial constants");
+    mappedConstants = static_cast<BYTE*>(mapped);
 }
 Spatial::~Spatial() {
+    if (constants && mappedConstants) { constants->Unmap(0, nullptr); mappedConstants = nullptr; }
     gpu.lifetime.Retire([rs = std::move(root), a = std::move(colour), b = std::move(guides),
         c = std::move(preview), descriptors = std::move(heap), cb = std::move(constants)] {});
     gpu.lifetime.Collect();
@@ -45,8 +48,9 @@ void Spatial::Record(unsigned slot, const DlssNr::Spatial::Constants& values, ID
     if (!source0 || !target0 || !values.width || !values.height)
         throw std::runtime_error("Spatial dispatch needs valid colour, target and dimensions.");
     ID3D12Resource* inputs[]{source0, source1 ? source1 : source0, source2 ? source2 : source0};
-    auto cpu = heap->GetCPUDescriptorHandleForHeapStart(); cpu.ptr += SIZE_T(slot) * 5 * stride;
-    auto descriptor = heap->GetGPUDescriptorHandleForHeapStart(); descriptor.ptr += UINT64(slot) * 5 * stride;
+    const unsigned ringSlot = gpu.FrameSlotIndex() * 4 + slot;
+    auto cpu = heap->GetCPUDescriptorHandleForHeapStart(); cpu.ptr += SIZE_T(ringSlot) * 5 * stride;
+    auto descriptor = heap->GetGPUDescriptorHandleForHeapStart(); descriptor.ptr += UINT64(ringSlot) * 5 * stride;
     for (auto* input : inputs) {
         D3D12_SHADER_RESOURCE_VIEW_DESC view{}; view.Format = input->GetDesc().Format;
         view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; view.Texture2D.MipLevels = 1;
@@ -55,9 +59,8 @@ void Spatial::Record(unsigned slot, const DlssNr::Spatial::Constants& values, ID
     }
     gpu.device->CreateUnorderedAccessView(target0, nullptr, nullptr, cpu); cpu.ptr += stride;
     gpu.device->CreateUnorderedAccessView(target1 ? target1 : target0, nullptr, nullptr, cpu);
-    void* mapped = nullptr; Check(constants->Map(0, nullptr, &mapped), "Spatial constants");
-    const UINT offset = slot * UINT(sizeof(DlssNr::Spatial::Constants));
-    memcpy(static_cast<BYTE*>(mapped) + offset, &values, sizeof(values)); constants->Unmap(0, nullptr);
+    const UINT offset = ringSlot * UINT(sizeof(DlssNr::Spatial::Constants));
+    memcpy(mappedConstants + offset, &values, sizeof(values));
     auto* commands = gpu.commands.Get(); ID3D12DescriptorHeap* heaps[]{heap.Get()};
     commands->SetDescriptorHeaps(1, heaps); commands->SetComputeRootSignature(root.Get());
     commands->SetPipelineState(pipeline); commands->SetComputeRootDescriptorTable(0, descriptor);

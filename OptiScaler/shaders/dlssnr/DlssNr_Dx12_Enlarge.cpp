@@ -28,7 +28,9 @@ ID3D12Resource* DlssNr_Dx12::State::EnlargeMatchedResidual(ID3D12GraphicsCommand
                                                            ID3D12Resource* proxy, ID3D12Resource* answer,
                                                            ID3D12Resource* depth, ID3D12Resource* motion,
                                                            const DlssNrFrameInfo& frame, const DlssNrConstants& resolve,
-                                                           bool reset, ID3D12CommandQueue* timingQueue)
+                                                           bool reset, ID3D12CommandQueue* timingQueue,
+                                                           ID3D12Resource* preResizedDepth,
+                                                           ID3D12Resource* preResizedMotion)
 {
     auto say = [&](const std::string& message) -> ID3D12Resource*
     {
@@ -134,41 +136,66 @@ ID3D12Resource* DlssNr_Dx12::State::EnlargeMatchedResidual(ID3D12GraphicsCommand
     encode.Mode = structural ? DlssNrMode_EncodeResizeField : DlssNrMode_EncodeProxyResidual;
     encode.Width = w;
     encode.Height = h;
-    encode.Passthrough = resolve.Passthrough;
+    encode.Passthrough = resolve.Passthrough & 1u;
     bool ok = shader.DispatchPass(cmd, encode, proxy, answer, nullptr, nullptr, nullptr, g.input.Get(), nullptr);
-    DlssNrConstants guides {};
-    guides.Mode = DlssNrMode_ResizePrivateGuides;
-    guides.Width = w;
-    guides.Height = h;
-    guides.GuideWidth = regions.depth.width;
-    guides.GuideHeight = regions.depth.height;
-    guides.DebugView = regions.depth.x;
-    guides.CompareMode = regions.depth.y;
-    guides.TransferStrength = float(regions.motion.width);
-    guides.ColourStrength = float(regions.motion.height);
-    guides.CompareSwap = regions.motion.x;
-    guides.Transfer = regions.motion.y;
+
     const auto referenceW = frame.MotionVectorsLowResolution ? frame.RenderSubrectWidth : frame.OutputWidth;
     const auto referenceH = frame.MotionVectorsLowResolution ? frame.RenderSubrectHeight : frame.OutputHeight;
-    guides.MvScaleX = frame.MvScaleX * float(w) / std::max(referenceW ? referenceW : regions.motion.width, 1u);
-    guides.MvScaleY = frame.MvScaleY * float(h) / std::max(referenceH ? referenceH : regions.motion.height, 1u);
+    float mvScaleX = frame.MvScaleX * float(w) / std::max(referenceW ? referenceW : regions.motion.width, 1u);
+    float mvScaleY = frame.MvScaleY * float(h) / std::max(referenceH ? referenceH : regions.motion.height, 1u);
     if (RunConfig().DlssNrHoldFrame.value_or_default())
-        guides.MvScaleX = guides.MvScaleY = 0;
-    ok &= shader.DispatchPass(cmd, guides, depth, motion, nullptr, nullptr, nullptr, g.depth.Get(), g.motion.Get());
+        mvScaleX = mvScaleY = 0;
+
+    // Reuse nr.depthSmall / nr.motionSmall when Run() already resampled them to this exact w x h.
+    bool reuseGuides = false;
+    if (preResizedDepth != nullptr && preResizedMotion != nullptr)
+    {
+        const auto pd = preResizedDepth->GetDesc(), pm = preResizedMotion->GetDesc();
+        reuseGuides = pd.Width == w && pd.Height == h && pm.Width == w && pm.Height == h;
+    }
+    if (!reuseGuides)
+    {
+        DlssNrConstants guides {};
+        guides.Mode = DlssNrMode_ResizePrivateGuides;
+        guides.Width = w;
+        guides.Height = h;
+        guides.GuideWidth = regions.depth.width;
+        guides.GuideHeight = regions.depth.height;
+        guides.DebugView = regions.depth.x;
+        guides.CompareMode = regions.depth.y;
+        guides.TransferStrength = float(regions.motion.width);
+        guides.ColourStrength = float(regions.motion.height);
+        guides.CompareSwap = regions.motion.x;
+        guides.Transfer = regions.motion.y;
+        guides.MvScaleX = mvScaleX;
+        guides.MvScaleY = mvScaleY;
+        ok &= shader.DispatchPass(cmd, guides, depth, motion, nullptr, nullptr, nullptr, g.depth.Get(), g.motion.Get());
+    }
     if (!ok)
     {
         g.reset = true;
         return say("DLSS enlargement guide/carrier preparation failed.");
     }
-    for (auto* r : { g.input.Get(), g.depth.Get(), g.motion.Get() })
-        Barrier(cmd, r, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    if (g.readable)
-        Barrier(cmd, g.output.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    {
+        BarrierBatch preEval(cmd);
+        preEval.Transition(g.input.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        if (!reuseGuides)
+        {
+            preEval.Transition(g.depth.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            preEval.Transition(g.motion.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+        if (g.readable)
+            preEval.Transition(g.output.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        preEval.Flush();
+    }
     DlssNr::PrivateUpscalerFrameDx12 f;
     f.color.resource = g.input.Get();
-    f.depth.resource = g.depth.Get();
-    f.motion.resource = g.motion.Get();
+    f.depth.resource = reuseGuides ? preResizedDepth : g.depth.Get();
+    f.motion.resource = reuseGuides ? preResizedMotion : g.motion.Get();
     f.exposure.resource = g.exposure.Get();
     f.output.resource = g.output.Get();
     f.width = w;
@@ -176,8 +203,9 @@ ID3D12Resource* DlssNr_Dx12::State::EnlargeMatchedResidual(ID3D12GraphicsCommand
     f.outputWidth = g.outW;
     f.outputHeight = g.outH;
     f.reset = reset || frame.Reset || g.reset || frames < g.lastFrame || frames > g.lastFrame + 1;
-    // Resampled motion already measures pixels at the private input resolution.
-    f.motionScaleX = f.motionScaleY = 1;
+    // Pre-resized nr.motionSmall carries unscaled game units; g.motion already baked mvScaleX/Y.
+    f.motionScaleX = reuseGuides ? mvScaleX : 1.0f;
+    f.motionScaleY = reuseGuides ? mvScaleY : 1.0f;
     // Post-upscale and finished-picture colour has already been de-jittered by the game.
     f.jitterX = f.jitterY = 0;
     f.frameTimeMs = std::isfinite(frame.FrameTimeMs) && frame.FrameTimeMs > 0 ? frame.FrameTimeMs : 16.67f;
@@ -185,9 +213,21 @@ ID3D12Resource* DlssNr_Dx12::State::EnlargeMatchedResidual(ID3D12GraphicsCommand
     if (ok && g.lastFrame == 0)
         LOG_INFO("NR enlargement: first private DLSS SR evaluation succeeded on producer queue {}",
                  (void*) g.queue.Get());
-    for (auto* r : { g.input.Get(), g.depth.Get(), g.motion.Get() })
-        Barrier(cmd, r, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    Barrier(cmd, g.output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    {
+        BarrierBatch postEval(cmd);
+        postEval.Transition(g.input.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        if (!reuseGuides)
+        {
+            postEval.Transition(g.depth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            postEval.Transition(g.motion.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        postEval.Transition(g.output.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        postEval.Flush();
+    }
     g.readable = true;
     g.lastFrame = frames;
     g.reset = !ok;

@@ -31,7 +31,7 @@ float3 NrEdgeAwareModel(float3 fullProxy, float2 uv)
     uint w, h; gSource.GetDimensions(w, h);
     float2 position = uv * float2(w, h) - 0.5;
     int2 base = int2(floor(position));
-    float3 fullLinear = gPassthrough != 0 ? SrgbToLinear(fullProxy) : fullProxy;
+    float3 fullLinear = NrPassthrough() ? SrgbToLinear(fullProxy) : fullProxy;
     float guide = log2(max(dot(max(fullLinear, 0), kLuma), kNrEditFloor));
     float3 joint = 0, spatial = 0;
     float jointWeight = 0, spatialWeight = 0;
@@ -49,7 +49,17 @@ float3 NrEdgeAwareModel(float3 fullProxy, float2 uv)
     }
     float3 edit = jointWeight > 1e-6 ? joint / jointWeight : spatial / max(spatialWeight, 1e-6);
     float3 answer = NrFitQualityModel(max(fullLinear, 0) * exp2(clamp(edit, -10, 10)));
-    return gPassthrough != 0 ? LinearToSrgb(answer) : answer;
+    return NrPassthrough() ? LinearToSrgb(answer) : answer;
+}
+
+float NrLogLumaEdit(int2 pixel, out float inputLight)
+{
+    float3 proxy = max(SanitizeFinite3(SrgbToLinear(gSource.Load(int3(pixel, 0)).rgb), 0), 0);
+    float3 model = max(SanitizeFinite3(SrgbToLinear(gModel.Load(int3(pixel, 0)).rgb), proxy), 0);
+    float proxyY = max(dot(proxy, kLuma), kNrEditFloor);
+    float modelY = max(dot(model, kLuma), kNrEditFloor);
+    inputLight = log2(proxyY);
+    return log2(modelY / proxyY);
 }
 
 // Two small, brightness-guided neighbourhoods split the edit into fine,
@@ -59,21 +69,26 @@ float4 NrSuppressHalo(int2 pixel)
 {
     float4 answer = gModel.Load(int3(pixel, 0));
     if (gHaloSuppression <= 0 && gHaloBrightSuppression <= 0) return answer;
-    float inputLight;
-    float3 edit = NrLogEdit(pixel, inputLight);
-    float a = dot(edit, kLuma);
-    float narrow = 0, wide = 0, narrowWeight = 0, wideWeight = 0;
+    float3 centerProxy = max(SanitizeFinite3(SrgbToLinear(gSource.Load(int3(pixel, 0)).rgb), 0), 0);
+    float3 centerModel = max(SanitizeFinite3(SrgbToLinear(answer.rgb), centerProxy), 0);
+    float centerProxyY = max(dot(centerProxy, kLuma), kNrEditFloor);
+    float centerModelY = max(dot(centerModel, kLuma), kNrEditFloor);
+    float inputLight = log2(centerProxyY);
+    float a = log2(centerModelY / centerProxyY);
+    // Center tap (0, 0) has spatialWeight 4 and delta 0 (weight 4) in both bands; seed directly.
+    float narrow = 4.0 * a, wide = 4.0 * a, narrowWeight = 4.0, wideWeight = 4.0;
     float peak = inputLight, trough = inputLight;
     int radius = int(clamp(round(gHaloRadius), 1, 4));
     [unroll] for (int y = -1; y <= 1; ++y) [unroll] for (int x = -1; x <= 1; ++x)
     {
+        if (x == 0 && y == 0) continue;
         float spatialWeight = (x == 0 ? 2.0 : 1.0) * (y == 0 ? 2.0 : 1.0);
         [unroll] for (int band = 0; band < 2; ++band)
         {
             int2 tap = clamp(pixel + int2(x, y) * radius * (band == 0 ? 1 : 3),
                              int2(0, 0), int2(gWidth - 1, gHeight - 1));
             float light;
-            float value = dot(NrLogEdit(tap, light), kLuma);
+            float value = NrLogLumaEdit(tap, light);
             peak = max(peak, light); trough = min(trough, light);
             float delta = light - inputLight;
             float weight = spatialWeight * exp(-2.0 * delta * delta);
@@ -89,6 +104,6 @@ float4 NrSuppressHalo(int2 pixel)
     shapedFine -= saturate(gHaloBrightSuppression) * max(wmax, wmin) * min(shapedFine, 0);
     float lift = shapedFine - fine - saturate(gHaloBrightSuppression) * wmin * min(mid, 0);
     if (lift <= 1e-6) return answer; // Preserve broad shading and the disabled result exactly.
-    float3 corrected = NrFitQualityModel(max(SrgbToLinear(answer.rgb), 0) * exp2(min(lift, 2.0)));
+    float3 corrected = NrFitQualityModel(centerModel * exp2(min(lift, 2.0)));
     return float4(LinearToSrgb(corrected), answer.a);
 }

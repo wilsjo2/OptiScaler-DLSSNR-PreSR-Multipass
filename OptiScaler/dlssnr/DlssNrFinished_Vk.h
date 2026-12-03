@@ -19,6 +19,7 @@ class FinishedVk
     void Reset(VkCommandBuffer cmd);
     void ResetPool(VkCommandPool pool);
     bool Present(VkQueue queue, VkPresentInfoKHR* present);
+    friend void FinishedVkPresent(VkQueue queue, VkPresentInfoKHR* present);
 };
 void FinishedVkSwapchain(VkDevice device, VkSwapchainKHR swapchain, const VkSwapchainCreateInfoKHR& info);
 void FinishedVkSubmitted(VkQueue queue, VkCommandBuffer cmd);

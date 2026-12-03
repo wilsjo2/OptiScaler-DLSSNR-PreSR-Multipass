@@ -375,6 +375,9 @@ void Shader_Vk::ReleaseImageResource()
 void Shader_Vk::SetImageLayout(VkCommandBuffer cmdBuffer, VkImage image, VkImageLayout oldLayout,
                                VkImageLayout newLayout, VkImageSubresourceRange subresourceRange)
 {
+    if (oldLayout == newLayout)
+        return;
+
     VkImageMemoryBarrier barrier {};
     barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
     barrier.oldLayout = oldLayout;
@@ -397,6 +400,11 @@ void Shader_Vk::SetImageLayout(VkCommandBuffer cmdBuffer, VkImage image, VkImage
     else if (oldLayout == VK_IMAGE_LAYOUT_GENERAL)
     {
         barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        sourceStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    }
+    else if (oldLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+    {
+        barrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
         sourceStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     }
 

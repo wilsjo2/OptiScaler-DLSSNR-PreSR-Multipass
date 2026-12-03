@@ -32,22 +32,25 @@ Scaling::Scaling(Gpu& g) : gpu(g) {
         D3D12_COMPUTE_PIPELINE_STATE_DESC desc{}; desc.pRootSignature = root.Get(); desc.CS = codes[i];
         Check(gpu.device->CreateComputePipelineState(&desc, IID_PPV_ARGS(&pipelines[i])), "Spatial filter");
     }
-    D3D12_DESCRIPTOR_HEAP_DESC h{}; h.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; h.NumDescriptors = 6; h.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    D3D12_DESCRIPTOR_HEAP_DESC h{}; h.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; h.NumDescriptors = 6 * Gpu::kFramesInFlight; h.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     Check(gpu.device->CreateDescriptorHeap(&h, IID_PPV_ARGS(&heap)), "Scaling descriptors");
-    stride = gpu.device->GetDescriptorHandleIncrementSize(h.Type); constants = gpu.Buffer(3 * 256, D3D12_HEAP_TYPE_UPLOAD);
+    stride = gpu.device->GetDescriptorHandleIncrementSize(h.Type);
+    constants = gpu.Buffer(3 * 256 * Gpu::kFramesInFlight, D3D12_HEAP_TYPE_UPLOAD);
+    void* mapped = nullptr; Check(constants->Map(0, nullptr, &mapped), "Scaling constants");
+    mappedConstants = static_cast<BYTE*>(mapped);
 }
 void Scaling::Run(unsigned slot, ID3D12Resource* input, ID3D12Resource* output, unsigned filter, bool enlarge) {
     if (slot >= 3 || filter >= 8) throw std::runtime_error("Invalid spatial filter/dispatch slot.");
     const auto in = input->GetDesc(), out = output->GetDesc();
     const unsigned pipeline = filter == 0 ? 0 : enlarge ? 8 : filter;
-    auto cpu = heap->GetCPUDescriptorHandleForHeapStart(); cpu.ptr += SIZE_T(slot) * 2 * stride;
-    auto descriptor = heap->GetGPUDescriptorHandleForHeapStart(); descriptor.ptr += UINT64(slot) * 2 * stride;
+    const unsigned ringSlot = gpu.FrameSlotIndex() * 3 + slot;
+    auto cpu = heap->GetCPUDescriptorHandleForHeapStart(); cpu.ptr += SIZE_T(ringSlot) * 2 * stride;
+    auto descriptor = heap->GetGPUDescriptorHandleForHeapStart(); descriptor.ptr += UINT64(ringSlot) * 2 * stride;
     D3D12_SHADER_RESOURCE_VIEW_DESC view{}; view.Format = in.Format; view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
     view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING; view.Texture2D.MipLevels = 1;
     gpu.device->CreateShaderResourceView(input, &view, cpu); cpu.ptr += stride;
     gpu.device->CreateUnorderedAccessView(output, nullptr, nullptr, cpu);
-    void* mapped = nullptr; Check(constants->Map(0, nullptr, &mapped), "Scaling constants");
-    auto* destination = static_cast<BYTE*>(mapped) + slot * 256;
+    auto* destination = mappedConstants + ringSlot * 256;
     if (filter == 0) {
         UpscaleShaderConstants values{};
         FsrEasuCon(values.const0, values.const1, values.const2, values.const3,
@@ -57,10 +60,9 @@ void Scaling::Run(unsigned slot, ID3D12Resource* input, ID3D12Resource* output, 
         const int values[]{int(in.Width), int(in.Height), int(out.Width), int(out.Height)};
         memcpy(destination, values, sizeof(values));
     }
-    constants->Unmap(0, nullptr);
     auto* c = gpu.commands.Get(); ID3D12DescriptorHeap* heaps[]{heap.Get()}; c->SetDescriptorHeaps(1, heaps);
     c->SetComputeRootSignature(root.Get()); c->SetPipelineState(pipelines[pipeline].Get());
-    c->SetComputeRootDescriptorTable(0, descriptor); c->SetComputeRootConstantBufferView(1, constants->GetGPUVirtualAddress() + slot * 256);
+    c->SetComputeRootDescriptorTable(0, descriptor); c->SetComputeRootConstantBufferView(1, constants->GetGPUVirtualAddress() + ringSlot * 256);
     const UINT tile = pipeline == 0 || pipeline == 8 ? 16 : 8;
     c->Dispatch((UINT(out.Width) + tile - 1) / tile, (out.Height + tile - 1) / tile, 1);
 }

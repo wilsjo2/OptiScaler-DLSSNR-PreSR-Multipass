@@ -68,6 +68,10 @@ public:
     // frame; the Difference debug view then shows this answer minus that one. It is read and left as it arrived.
     ID3D12Resource* LastAnswer() const { return lastAnswer; }
     ID3D12Resource* differenceAgainst = nullptr;
+    // Optional UAV backbuffer target (in UNORDERED_ACCESS state). Consumed by the next Run() call:
+    // when eligible (no HDR tuning, no foveation preview, no multi-stage chain), Run() writes directly into it
+    // and returns it in UNORDERED_ACCESS state, skipping the final swapchain CopyResource.
+    ID3D12Resource* directTarget = nullptr;
     ID3D12Resource* ModelInput() const { return advanced ? chainInput.Get() : proxy.Get(); } // Diagnostic readback; UAV after Run completes.
     std::pair<UINT, UINT> PassModelSize(unsigned pass) const;
     // Diagnostic: NrPassBorrow outcome of each network evaluation of the last frame; 0 evaluations when it did not borrow.
@@ -118,6 +122,7 @@ private:
     ComPtr<ID3D12PipelineState> shader, captureColour;
     ComPtr<ID3D12DescriptorHeap> heap;
     ComPtr<ID3D12Resource> constants, proxy, original, answer, output, depth, motion, passInput;
+    BYTE* mappedConstants = nullptr;
     ComPtr<ID3D12Resource> fullProxy, flowInput;
     ComPtr<ID3D12Resource> resizeInput, enlarged, boundedDlss, exposure;
     // Settings::editInterval: resizeInput holds the edit of the last evaluated frame; fieldAge counts the frames since.
@@ -155,7 +160,8 @@ private:
     // clamp from a re-apply result uses ReapplyClampSlot, so no slot is rewritten with other inputs in one list.
     static constexpr UINT ReapplySlot(unsigned pass) { return 105 + 7 * (pass - 1); }
     static constexpr UINT ReapplyClampSlot = 105 + 7 * (Settings::MaxPasses - 1), SteadySlot = ReapplyClampSlot + 7,
-                          SlotCount = SteadySlot + 7;
+                          LabelSlot1 = SteadySlot + 7, LabelSlot2 = LabelSlot1 + 7,
+                          SlotCount = LabelSlot2 + 7;
     // Settings::editSmoothing ("Steady edit"): the blended answer and the kept edit (two, read one and write the other),
     // at the model's size. keptValid: the kept edit belongs to the frame before.
     ComPtr<ID3D12Resource> steadyAnswer, keptEdit[2];

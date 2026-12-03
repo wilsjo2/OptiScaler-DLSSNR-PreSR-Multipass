@@ -363,8 +363,8 @@ unsigned int Context::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Device* devi
             }
             if (inside && state.hostMotion)
             {
-                const auto transition = [&](ID3D12Resource* resource, D3D12_RESOURCE_STATES from,
-                                            D3D12_RESOURCE_STATES to)
+                const auto makeTransition = [](ID3D12Resource* resource, D3D12_RESOURCE_STATES from,
+                                               D3D12_RESOURCE_STATES to)
                 {
                     D3D12_RESOURCE_BARRIER barrier {};
                     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -372,12 +372,16 @@ unsigned int Context::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Device* devi
                     barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                     barrier.Transition.StateBefore = from;
                     barrier.Transition.StateAfter = to;
-                    cmdList->ResourceBarrier(1, &barrier);
+                    return barrier;
                 };
                 // (The model's guides arrive readable: NON_PIXEL_SHADER_RESOURCE.)
-                transition(motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                transition(state.hostMotion.get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                           D3D12_RESOURCE_STATE_COPY_DEST);
+                D3D12_RESOURCE_BARRIER pre[2] = {
+                    makeTransition(motion, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                   D3D12_RESOURCE_STATE_COPY_SOURCE),
+                    makeTransition(state.hostMotion.get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                   D3D12_RESOURCE_STATE_COPY_DEST)
+                };
+                cmdList->ResourceBarrier(2, pre);
                 D3D12_TEXTURE_COPY_LOCATION to {}, from {};
                 to.pResource = state.hostMotion.get();
                 to.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -385,9 +389,13 @@ unsigned int Context::Run(ID3D12GraphicsCommandList* cmdList, ID3D12Device* devi
                 from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
                 const D3D12_BOX box { region.x, region.y, 0, region.x + region.width, region.y + region.height, 1 };
                 cmdList->CopyTextureRegion(&to, 0, 0, 0, &from, &box);
-                transition(state.hostMotion.get(), D3D12_RESOURCE_STATE_COPY_DEST,
-                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                transition(motion, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                D3D12_RESOURCE_BARRIER post[2] = {
+                    makeTransition(state.hostMotion.get(), D3D12_RESOURCE_STATE_COPY_DEST,
+                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    makeTransition(motion, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                   D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
+                };
+                cmdList->ResourceBarrier(2, post);
                 motion = state.hostMotion.get();
                 if (!state.hostMotionTold)
                     LOG_INFO("DLSS-NR native model: the motion vectors are a {}x{} region at {},{} of a {}x{} texture; "

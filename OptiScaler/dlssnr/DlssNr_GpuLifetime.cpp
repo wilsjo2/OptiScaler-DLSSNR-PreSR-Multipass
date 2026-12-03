@@ -21,20 +21,128 @@ template <typename T> T* Identity(T* object)
 // A submission notification has reached some tracker: the ExecuteCommandLists hook is live, so a recording that
 // closes without one was really thrown away.
 std::atomic_bool submissionsSeen { false };
+struct SharedTimeline
+{
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    UINT64 value = 0;
+    bool failed = false;
+};
+
+struct ActiveSubmitBatch
+{
+    ID3D12CommandQueue* rawQueue = nullptr;
+    ID3D12CommandQueue* realQueue = nullptr;
+    ID3D12CommandList* const* rawLists = nullptr;
+    UINT count = 0;
+    ID3D12CommandList* stackLists[32] {};
+    std::vector<ID3D12CommandList*> heapLists;
+    ID3D12CommandList* const* realLists = nullptr;
+    std::shared_ptr<SharedTimeline> timeline;
+    UINT64 signalValue = 0;
+    bool hasSignal = false;
+    bool signalled = false;
+    ActiveSubmitBatch* previous = nullptr;
+};
+
+thread_local ActiveSubmitBatch* tActiveSubmitBatch = nullptr;
+
+struct ActiveResetBatch
+{
+    ID3D12CommandList* rawCmd = nullptr;
+    ID3D12CommandList* realCmd = nullptr;
+    ActiveResetBatch* previous = nullptr;
+};
+
+thread_local ActiveResetBatch* tActiveResetBatch = nullptr;
 } // namespace
+
+namespace Detail
+{
+void* BeginSubmitBatch(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists)
+{
+    auto* batch = new ActiveSubmitBatch();
+    batch->rawQueue = queue;
+    batch->realQueue = Identity(queue);
+    batch->rawLists = lists;
+    batch->count = count;
+    if (count <= _countof(batch->stackLists))
+    {
+        for (UINT i = 0; i < count; ++i)
+            batch->stackLists[i] = Identity(lists[i]);
+        batch->realLists = batch->stackLists;
+    }
+    else
+    {
+        batch->heapLists.resize(count);
+        for (UINT i = 0; i < count; ++i)
+            batch->heapLists[i] = Identity(lists[i]);
+        batch->realLists = batch->heapLists.data();
+    }
+    batch->previous = tActiveSubmitBatch;
+    tActiveSubmitBatch = batch;
+    return batch;
+}
+
+void EndSubmitBatch(void* token)
+{
+    auto* batch = static_cast<ActiveSubmitBatch*>(token);
+    if (!batch)
+        return;
+    tActiveSubmitBatch = batch->previous;
+    delete batch;
+}
+
+bool ActiveSubmitBatchInfo(ID3D12CommandQueue*& realQueue, ID3D12CommandList* const*& realLists, UINT& count)
+{
+    if (!tActiveSubmitBatch)
+        return false;
+    realQueue = tActiveSubmitBatch->realQueue;
+    realLists = tActiveSubmitBatch->realLists;
+    count = tActiveSubmitBatch->count;
+    return true;
+}
+
+bool ActiveSubmitBatchSignal(ID3D12Fence*& fence, UINT64& value)
+{
+    if (!tActiveSubmitBatch || !tActiveSubmitBatch->hasSignal || !tActiveSubmitBatch->signalled ||
+        !tActiveSubmitBatch->timeline || !tActiveSubmitBatch->timeline->fence)
+        return false;
+    fence = tActiveSubmitBatch->timeline->fence.Get();
+    value = tActiveSubmitBatch->signalValue;
+    return true;
+}
+
+void* BeginResetBatch(ID3D12CommandList* cmd)
+{
+    auto* batch = new ActiveResetBatch();
+    batch->rawCmd = cmd;
+    batch->realCmd = Identity(cmd);
+    batch->previous = tActiveResetBatch;
+    tActiveResetBatch = batch;
+    return batch;
+}
+
+void EndResetBatch(void* token)
+{
+    auto* batch = static_cast<ActiveResetBatch*>(token);
+    if (!batch)
+        return;
+    tActiveResetBatch = batch->previous;
+    delete batch;
+}
+
+ID3D12CommandList* ActiveResetBatchIdentity() { return tActiveResetBatch ? tActiveResetBatch->realCmd : nullptr; }
+
+void MarkSubmissionsSeen() { submissionsSeen.store(true, std::memory_order_relaxed); }
+} // namespace Detail
 
 struct GpuLifetime::Impl
 {
     // Reset notifications may arrive on a different engine thread from Record/Retire.
     // Recursive because collection/destruction can re-enter the tracker on this thread.
     std::recursive_mutex mutex;
-    struct Timeline
-    {
-        Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue;
-        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
-        UINT64 value = 0;
-        bool failed = false;
-    };
+    using Timeline = SharedTimeline;
     struct Recording
     {
         ID3D12CommandList* commands = nullptr; // identity only, never dereferenced
@@ -97,7 +205,15 @@ struct GpuLifetime::Impl
     Uses currentGeneration;
     std::vector<Retired> retired;
     std::vector<std::shared_ptr<Timeline>> timelines;
+    std::atomic<uint32_t> recordingCount { 0 };
+    std::atomic<uint32_t> retiredCount { 0 };
+    std::atomic<bool> collectingAtomic { false };
     bool collecting = false;
+    void SyncCounts()
+    {
+        recordingCount.store(static_cast<uint32_t>(recordings.size()), std::memory_order_release);
+        retiredCount.store(static_cast<uint32_t>(retired.size()), std::memory_order_release);
+    }
     static bool Complete(const Uses& uses)
     {
         return std::all_of(uses.begin(), uses.end(), [](const auto& use) { return use->Complete(); });
@@ -155,6 +271,7 @@ void GpuLifetime::Record(ID3D12GraphicsCommandList* commands)
     }
     impl->currentGeneration.push_back(use);
     impl->recordings.push_back(std::move(use));
+    impl->SyncCounts();
 }
 std::function<GpuLifetime::Recorded()> GpuLifetime::RecordingProbe(ID3D12GraphicsCommandList* commands)
 {
@@ -177,14 +294,20 @@ std::function<GpuLifetime::Recorded()> GpuLifetime::RecordingProbe(ID3D12Graphic
 }
 void GpuLifetime::Submitted(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists)
 {
-    submissionsSeen = true;
+    submissionsSeen.store(true, std::memory_order_relaxed);
+    if (impl->recordingCount.load(std::memory_order_acquire) == 0)
+        return;
     std::lock_guard lock(impl->mutex);
     if (impl->recordings.empty())
         return;
+    auto* batch = tActiveSubmitBatch && tActiveSubmitBatch->rawQueue == queue &&
+                          tActiveSubmitBatch->rawLists == lists && tActiveSubmitBatch->count == count
+                      ? tActiveSubmitBatch
+                      : nullptr;
     std::vector<Impl::Recording*> matched;
     for (UINT i = 0; i < count; ++i)
     {
-        const auto* commands = Identity(lists[i]);
+        const auto* commands = batch ? batch->realLists[i] : Identity(lists[i]);
         for (const auto& use : impl->recordings)
             if (use->open && use->commands == commands &&
                 std::find(matched.begin(), matched.end(), use.get()) == matched.end())
@@ -192,12 +315,32 @@ void GpuLifetime::Submitted(ID3D12CommandQueue* queue, UINT count, ID3D12Command
     }
     if (!matched.empty())
     {
-        const auto timeline = impl->QueueTimeline(Identity(queue));
-        // One signal covers every matched list in this actual ExecuteCommandLists notification.
-        const bool signalled = timeline && !timeline->failed && timeline->value != UINT64_MAX - 1 &&
-                               SUCCEEDED(timeline->queue->Signal(timeline->fence.Get(), ++timeline->value));
-        if (timeline && !signalled)
-            timeline->failed = true;
+        std::shared_ptr<Impl::Timeline> timeline;
+        UINT64 signalValue = 0;
+        bool signalled = false;
+        if (batch && batch->hasSignal)
+        {
+            timeline = batch->timeline;
+            signalValue = batch->signalValue;
+            signalled = batch->signalled;
+        }
+        else
+        {
+            timeline = impl->QueueTimeline(batch ? batch->realQueue : Identity(queue));
+            // One signal covers every matched list in this actual ExecuteCommandLists notification.
+            signalled = timeline && !timeline->failed && timeline->value != UINT64_MAX - 1 &&
+                        SUCCEEDED(timeline->queue->Signal(timeline->fence.Get(), ++timeline->value));
+            if (timeline && !signalled)
+                timeline->failed = true;
+            signalValue = timeline ? timeline->value : 0;
+            if (batch)
+            {
+                batch->timeline = timeline;
+                batch->signalValue = signalValue;
+                batch->signalled = signalled;
+                batch->hasSignal = true;
+            }
+        }
         for (auto* use : matched)
         {
             if (!signalled)
@@ -205,24 +348,37 @@ void GpuLifetime::Submitted(ID3D12CommandQueue* queue, UINT count, ID3D12Command
                 use->signalFailed = true;
                 continue;
             }
-            use->completions[timeline] = timeline->value;
+            use->completions[timeline] = signalValue;
         }
     }
     Collect();
 }
 void GpuLifetime::ResetRecording(ID3D12CommandList* commands)
 {
+    if (impl->recordingCount.load(std::memory_order_acquire) == 0)
+        return;
     std::lock_guard lock(impl->mutex);
-    commands = Identity(commands);
+    if (impl->recordings.empty())
+        return;
+    const auto* realCmd = tActiveResetBatch && (tActiveResetBatch->rawCmd == commands ||
+                                                tActiveResetBatch->realCmd == commands)
+                              ? tActiveResetBatch->realCmd
+                              : Identity(commands);
+    bool closed = false;
     for (auto& use : impl->recordings)
-        if (use->commands == commands)
+        if (use->commands == realCmd)
+        {
             use->open = false;
-    Collect();
+            closed = true;
+        }
+    if (closed || !impl->retired.empty())
+        Collect();
 }
 void GpuLifetime::Retire(std::function<void()> destroy)
 {
     std::lock_guard lock(impl->mutex);
     impl->retired.push_back({ impl->currentGeneration, std::move(destroy) });
+    impl->SyncCounts();
     Collect();
 }
 void GpuLifetime::BeginGeneration()
@@ -233,15 +389,27 @@ void GpuLifetime::BeginGeneration()
 }
 void GpuLifetime::Collect()
 {
+    if (impl->recordingCount.load(std::memory_order_acquire) == 0 &&
+        impl->retiredCount.load(std::memory_order_acquire) == 0)
+        return;
     std::lock_guard lock(impl->mutex);
     if (impl->collecting)
         return;
     struct CollectionScope
     {
         bool& active;
-        explicit CollectionScope(bool& value) : active(value) { active = true; }
-        ~CollectionScope() { active = false; }
-    } scope(impl->collecting);
+        std::atomic<bool>& atomicActive;
+        CollectionScope(bool& value, std::atomic<bool>& atomicValue) : active(value), atomicActive(atomicValue)
+        {
+            active = true;
+            atomicActive.store(true, std::memory_order_release);
+        }
+        ~CollectionScope()
+        {
+            active = false;
+            atomicActive.store(false, std::memory_order_release);
+        }
+    } scope(impl->collecting, impl->collectingAtomic);
     for (;;)
     {
         std::vector<std::function<void()>> ready;
@@ -255,6 +423,7 @@ void GpuLifetime::Collect()
                       });
         std::erase_if(impl->recordings, [](const auto& use) { return use->Complete(); });
         std::erase_if(impl->currentGeneration, [](const auto& use) { return use->Complete(); });
+        impl->SyncCounts();
         if (ready.empty())
             break;
         // NGX destruction can re-enter queue/reset hooks and Retire. No callback may
@@ -265,12 +434,18 @@ void GpuLifetime::Collect()
 }
 bool GpuLifetime::Idle()
 {
+    if (impl->recordingCount.load(std::memory_order_acquire) == 0 &&
+        impl->retiredCount.load(std::memory_order_acquire) == 0 &&
+        !impl->collectingAtomic.load(std::memory_order_acquire))
+        return true;
     std::lock_guard lock(impl->mutex);
     Collect();
     return !impl->collecting && impl->recordings.empty();
 }
 void GpuLifetime::FinishSubmitted()
 {
+    if (impl->recordingCount.load(std::memory_order_acquire) == 0)
+        return;
     std::lock_guard lock(impl->mutex);
     for (auto& use : impl->recordings)
         if (!use->completions.empty() && use->Finished())

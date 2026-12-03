@@ -40,9 +40,43 @@
 
 #include <mutex>
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include "DlssNr_ResidualPair.h"
 #include "../output_scaling/OS_Dx12.h"
+
+namespace DlssNr::Detail
+{
+void* BeginSubmitBatch(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists);
+void EndSubmitBatch(void* token);
+bool ActiveSubmitBatchInfo(ID3D12CommandQueue*& realQueue, ID3D12CommandList* const*& realLists, UINT& count);
+bool ActiveSubmitBatchSignal(ID3D12Fence*& fence, UINT64& value);
+void* BeginResetBatch(ID3D12CommandList* cmd);
+void EndResetBatch(void* token);
+ID3D12CommandList* ActiveResetBatchIdentity();
+void MarkSubmissionsSeen();
+
+struct ScopedSubmitBatch
+{
+    void* token = nullptr;
+    ScopedSubmitBatch(ID3D12CommandQueue* queue, UINT count, ID3D12CommandList* const* lists)
+        : token(BeginSubmitBatch(queue, count, lists))
+    {
+    }
+    ~ScopedSubmitBatch() { EndSubmitBatch(token); }
+    ScopedSubmitBatch(const ScopedSubmitBatch&) = delete;
+    ScopedSubmitBatch& operator=(const ScopedSubmitBatch&) = delete;
+};
+
+struct ScopedResetBatch
+{
+    void* token = nullptr;
+    explicit ScopedResetBatch(ID3D12CommandList* cmd) : token(BeginResetBatch(cmd)) {}
+    ~ScopedResetBatch() { EndResetBatch(token); }
+    ScopedResetBatch(const ScopedResetBatch&) = delete;
+    ScopedResetBatch& operator=(const ScopedResetBatch&) = delete;
+};
+} // namespace DlssNr::Detail
 
 using DlssNr::Profiles::PassSettings;
 
@@ -90,7 +124,8 @@ struct DlssNr_Dx12::State
     ID3D12Resource* EnlargeMatchedResidual(ID3D12GraphicsCommandList* cmd, ID3D12Device* device, ID3D12Resource* proxy,
                                            ID3D12Resource* answer, ID3D12Resource* depth, ID3D12Resource* motion,
                                            const DlssNrFrameInfo& frame, const DlssNrConstants& resolve, bool reset,
-                                           ID3D12CommandQueue* queue);
+                                           ID3D12CommandQueue* queue, ID3D12Resource* preResizedDepth = nullptr,
+                                           ID3D12Resource* preResizedMotion = nullptr);
 
     // What the pass costs on the GPU, for the breakdown in the overlay.
     std::unique_ptr<DlssNrGpuTime> gpuTime;
@@ -105,6 +140,8 @@ struct DlssNr_Dx12::State
     DlssNr::PipelineCaptureFrame* pipelineCapture = nullptr; // Owned by lifetime retirement after End.
     std::filesystem::path pipelineCaptureDirectory;
     unsigned pipelineCaptureRemaining = 0;
+    std::atomic<bool> pipelineCaptureActive { false };
+    ID3D12GraphicsCommandList* activeRunCmdList = nullptr;
 
     unsigned long long frames = 0;
 
@@ -156,6 +193,39 @@ struct DlssNr_Dx12::State
 
     void Barrier(ID3D12GraphicsCommandList* cmdList, ID3D12Resource* res, D3D12_RESOURCE_STATES from,
                  D3D12_RESOURCE_STATES to);
+
+    struct BarrierBatch
+    {
+        ID3D12GraphicsCommandList* cmd = nullptr;
+        D3D12_RESOURCE_BARRIER barriers[16] {};
+        UINT count = 0;
+
+        explicit BarrierBatch(ID3D12GraphicsCommandList* cmdList) : cmd(cmdList) {}
+
+        void Transition(ID3D12Resource* res, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to)
+        {
+            if (!res || from == to)
+                return;
+            if (count == _countof(barriers))
+                Flush();
+            auto& b = barriers[count++];
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+            b.Transition.pResource = res;
+            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            b.Transition.StateBefore = from;
+            b.Transition.StateAfter = to;
+        }
+
+        void Flush()
+        {
+            if (count > 0 && cmd)
+            {
+                cmd->ResourceBarrier(count, barriers);
+                count = 0;
+            }
+        }
+    };
 
     // A typeless resource cannot be viewed, and NGX builds its own views with nothing to tell it which
     // format to use. Depth is very often declared typeless, so the typed member of the same family is
@@ -481,12 +551,15 @@ struct DlssNr_Dx12::State
     {
         ID3D12GraphicsCommandList* cmdList;
         ID3D12Device* device;
+        ID3D12Resource* source;
+        D3D12_RESOURCE_STATES sourceState;
         ID3D12Resource* target;
         D3D12_RESOURCE_STATES targetState;
         const DlssNrFrameInfo& frame;
         float workScale;
         bool targetSupportsUav;
         bool spatial = false;
+        bool skipKeep = false;
         bool encodeSucceeded = false;
         float whitePoint = 1.0f;
         ID3D12Resource* modelInput = nullptr;

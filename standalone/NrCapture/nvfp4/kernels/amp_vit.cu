@@ -34,13 +34,61 @@
 #define AMP_VIT_F32ACC 0
 #endif
 // attention: 64-key groups per shared-memory stage (two stages of 4 KB x ATT_SG)
+// Native FP8: ATT_SG=1 (8 KB smem, matches NVIDIA's 9.2 KB ELF) so attention co-schedules with vqkv/vproj and starts after 1 QKV tile.
 #ifndef ATT_SG
+#if NR_NATIVE_FP8
+#define ATT_SG 1
+#else
 #define ATT_SG 4
+#endif
+#endif
+#ifndef ATT_ORD
+#define ATT_ORD 0
+#endif
+#ifndef ATT_SEL
+#define ATT_SEL 1
 #endif
 #ifndef GEMM_NS
 #define GEMM_NS 3
-#endif                                  // GEMM kernels: shared-memory stages of 8 groups x 2 K blocks (8 KB each)
+#endif                                  // QKV / expand default: 3 stages x 8 KB (24 KB)
+#ifndef EXPAND_NS
+#define EXPAND_NS 3
+#endif                                  // expand: 3 stages x 8 KB (24 KB, 4 warps)
+#ifndef CONTRACT_NS
+#define CONTRACT_NS 2
+#endif                                  // contract: 2 stages x 8 KB (16 KB, 4 warps, zero spills)
+#ifndef PROJ_NW
+#define PROJ_NW 4
+#endif                                  // projection: 4 warps (32x4x1, matches NVIDIA's launch shape)
+#ifndef PROJ_KB
+#if NR_NATIVE_FP8
+#define PROJ_KB 1
+#else
+#define PROJ_KB 2
+#endif
+#endif                                  // projection: 1 head/stage (8 KB smem, 1-flag wait granularity on native FP8)
+#ifndef PROJ_NS
+#define PROJ_NS 2
+#endif
+#ifndef QKV_NS
+#if NR_NATIVE_FP8
+#define QKV_NS 2
+#else
+#define QKV_NS GEMM_NS
+#endif
+#endif
+#ifndef QKV_KB
+#if NR_NATIVE_FP8
+#define QKV_KB 1
+#else
+#define QKV_KB 2
+#endif
+#endif
+#ifndef GEMM_WPIPE
+#define GEMM_WPIPE 0
+#endif
 #define STAGE_BYTES 8192u
+#define STAGE1_BYTES 4096u
 #define FLOOR_BITS 0x388205FFu          // NVIDIA's norm / denominator floor (f32 bits), narrowed to f16 = 1040 * 2^-24
 
 struct FfnParams {          // expand / contract / projection: the runtime's 72 bytes
@@ -63,8 +111,25 @@ struct RepackParams {       // the runtime's 24 bytes
 #define AMP_PREPARED 0
 #endif
 #define WS (1u + AMP_PREPARED)
-#ifndef GEMM_MINB                       // lab: minimum CTAs per SM for the expand / contract / projection kernels
+#ifndef GEMM_MINB                       // lab: minimum CTAs per SM for expand / contract / projection kernels
 #define GEMM_MINB 3
+#endif
+#ifndef PROJ_MINB
+#if NR_NATIVE_FP8
+#define PROJ_MINB 3
+#else
+#define PROJ_MINB 2
+#endif
+#endif
+#ifndef QKV_MINB
+#if NR_NATIVE_FP8
+#define QKV_MINB 3
+#else
+#define QKV_MINB 2
+#endif
+#endif
+#ifndef ATT_MINB
+#define ATT_MINB 2
 #endif
 
 AMP_INLINE int tiles_of(int n) { return (n - 1) / 128 + 1; }
@@ -79,11 +144,35 @@ AMP_INLINE void st_v4(u8* p, u32 a, u32 b, u32 c, u32 d) { amp_v4 v = {a, b, c, 
 #ifndef AMP_VIT_OLD_CODEC
 #define AMP_VIT_OLD_CODEC 0
 #endif
-#if AMP_VIT_OLD_CODEC
+#if NR_NATIVE_FP8
+AMP_INLINE u32 e8w(u32 lo, u32 hi) { return amp_native_e4m3x4(lo, hi); }
+AMP_INLINE void mma_e4m3(u32* c, const amp_v4& a, u32 b0, u32 b1)
+{
+    asm("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+        : "+r"(c[0]), "+r"(c[1]) : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
+}
+AMP_INLINE void mma_e4m3_z(u32* d, const amp_v4& a, u32 b0, u32 b1)
+{
+    const u32 z = 0u;
+    asm("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%8,%9};"
+        : "=r"(d[0]), "=r"(d[1]) : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1), "r"(z), "r"(z));
+}
+#elif AMP_VIT_OLD_CODEC
 AMP_INLINE u32 e8w(u32 lo, u32 hi) { return amp_h2x2_to_e4m3x4(lo, hi); }
 #else
 AMP_INLINE u32 e8w(u32 lo, u32 hi) { return amp_h2x2_to_e4m3x4_fast(lo, hi); }
 #endif
+// split-K f16x2 global merge: 128-bit vector reduction on sm_90+ (sm_120), scalar on sm_86 / sm_89
+AMP_INLINE void red_add_h2_v4(u32* cell, u32 a0, u32 a1, u32 b0, u32 b1)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    asm volatile("red.relaxed.gpu.global.v4.f16x2.add.noftz [%0], {%1, %2, %3, %4};"
+                 :: "l"((u64)cell), "r"(a0), "r"(a1), "r"(b0), "r"(b1) : "memory");
+#else
+    amp_red_add_h2(cell + 0, a0); amp_red_add_h2(cell + 1, a1);
+    amp_red_add_h2(cell + 2, b0); amp_red_add_h2(cell + 3, b1);
+#endif
+}
 // Lab timing switches (WRONG numbers, never shipped): AMP_TIME_NOADEC (activation A fragments), AMP_TIME_NOWDEC (weight
 // B fragments of the GEMMs), AMP_TIME_NOKVDEC (attention K / V fragments): the e4m3 decode replaced by byte moves.
 #ifndef AMP_TIME_NOADEC
@@ -175,54 +264,64 @@ AMP_INLINE void step32(u32* c, const u32* a0, const u32* a1, const u32* b0, cons
 // two 32-channel K blocks); B (weights, weight layout = B-fragment order) straight from global, 16 B per lane = two
 // fragments.
 
-// stage s of the input: K blocks kb0, kb0 + 1 of the tile's 8 groups -> [group][kb][512] (groups >= G: zeros)
-AMP_INLINE void stage_issue(u8* st, const u8* src, u32 gstride, u32 tile, int G, u32 kb0, u32 tid)
+// stage s of the input: KB_PER_STAGE (1 or 2) K blocks of the tile's 8 groups -> [group][kb][512] (groups >= G: zeros)
+template <int NW = 4, int KB_PER_STAGE = 2>
+AMP_INLINE void stage_issue_nw(u8* st, const u8* src, u32 gstride, u32 tile, int G, u32 kb0, u32 tid)
 {
+    constexpr u32 THREADS = 32u * (u32)NW;
+    constexpr u32 CHUNKS = 256u * (u32)KB_PER_STAGE;
+    constexpr u32 REPS = CHUNKS / THREADS;
 #pragma unroll
-    for (u32 r = 0; r < 4; ++r) {
-        const u32 c = tid + 128u * r, gi = c >> 6, part = (c >> 5) & 1u, off = (c & 31u) * 16u;
+    for (u32 r = 0; r < REPS; ++r) {
+        const u32 c = tid + THREADS * r;
+        const u32 gi = (KB_PER_STAGE == 2) ? (c >> 6) : (c >> 5);
+        const u32 part = (KB_PER_STAGE == 2) ? ((c >> 5) & 1u) : 0u;
+        const u32 off = (c & 31u) * 16u;
         const u32 grp = tile * 8u + gi;
-        const u32 dst = amp_smem(st + gi * 1024u + part * 512u + off);
+        const u32 dst = amp_smem(st + gi * (512u * (u32)KB_PER_STAGE) + part * 512u + off);
         if ((int)grp < G) amp_cp_async16(dst, src + (u64)grp * gstride + (kb0 + part) * 512u + off);
         else amp_cp_async16_zfill(dst, src, 0u);
     }
     amp_cp_async_commit();
 }
 
-// the products of one stage: K blocks kbl, kbl + 1 (weight rows at wb + kb * kstride + np * 512, wb includes lane * 16)
-template <int NP>
-AMP_INLINE void stage_mma(u32 (&acc)[4][2 * NP][2], const u8* st, u32 th, u32 lane, const u8* wb, u32 kstride, u32 kbl)
+// the products of one stage: KB_PER_STAGE (1 or 2) K blocks (weight rows at wb + kb * kstride + np * 512, wb includes lane * 16)
+template <int MW, int NP, int KB_PER_STAGE = 2>
+AMP_INLINE void stage_mma_nw(u32 (&acc)[MW][2 * NP][2], const u8* st, u32 th, u32 lane, const u8* wb, u32 kstride, u32 kbl)
 {
 #if NR_NATIVE_FP8
 #pragma unroll
-    for (unsigned part = 0; part < 2; ++part) {
-        amp_v4 input[4];
+    for (unsigned part = 0; part < (unsigned)KB_PER_STAGE; ++part) {
+        amp_v4 input[MW];
 #pragma unroll
-        for (unsigned row = 0; row < 4; ++row)
-            input[row] = *(const amp_v4*)(st + (th * 4u + row) * 1024u + part * 512u + lane * 16u);
+        for (unsigned row = 0; row < (unsigned)MW; ++row)
+            input[row] = *(const amp_v4*)(st + (th * (u32)MW + row) * (512u * (u32)KB_PER_STAGE) + part * 512u + lane * 16u);
         const u8* weights = wb + (u64)(kbl + part) * kstride;
+#if GEMM_WPIPE
+        amp_v4 wnext = amp_load_nc(weights);
+#endif
 #pragma unroll
-        for (unsigned n = 0; n < NP; ++n) {
+        for (unsigned n = 0; n < (unsigned)NP; ++n) {
+#if GEMM_WPIPE
+            const amp_v4 w = wnext;
+            if (n + 1u < (unsigned)NP) wnext = amp_load_nc(weights + (n + 1u) * 512u);
+#else
             const amp_v4 w = amp_load_nc(weights + n * 512u);
+#endif
 #pragma unroll
-            for (unsigned row = 0; row < 4; ++row) {
-                const amp_v4 a = input[row];
-                u32* left = acc[row][2 * n];
-                u32* right = acc[row][2 * n + 1];
-                asm("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
-                    : "+r"(left[0]), "+r"(left[1]) : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(w.x), "r"(w.y));
-                asm("mma.sync.aligned.m16n8k32.row.col.f16.e4m3.e4m3.f16 {%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
-                    : "+r"(right[0]), "+r"(right[1]) : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(w.z), "r"(w.w));
+            for (unsigned row = 0; row < (unsigned)MW; ++row) {
+                mma_e4m3(acc[row][2u * n], input[row], w.x, w.y);
+                mma_e4m3(acc[row][2u * n + 1u], input[row], w.z, w.w);
             }
         }
     }
 #else
 #pragma unroll
-    for (u32 part = 0; part < 2; ++part) {
-        u32 A0[4][4], A1[4][4];
+    for (u32 part = 0; part < (u32)KB_PER_STAGE; ++part) {
+        u32 A0[MW][4], A1[MW][4];
 #pragma unroll
-        for (u32 m = 0; m < 4; ++m) {
-            const amp_v4 a = *(const amp_v4*)(st + (th * 4u + m) * 1024u + part * 512u + lane * 16u);
+        for (u32 m = 0; m < (u32)MW; ++m) {
+            const amp_v4 a = *(const amp_v4*)(st + (th * (u32)MW + m) * (512u * (u32)KB_PER_STAGE) + part * 512u + lane * 16u);
             const u32 a8[4] = {a.x, a.y, a.z, a.w};
             frag_a(a8, A0[m], A1[m]);
         }
@@ -240,7 +339,7 @@ AMP_INLINE void stage_mma(u32 (&acc)[4][2 * NP][2], const u8* st, u32 th, u32 la
             frag_w(bh, C0, C1);
 #endif
 #pragma unroll
-            for (u32 m = 0; m < 4; ++m) {
+            for (u32 m = 0; m < (u32)MW; ++m) {
                 step32(acc[m][2u * np], A0[m], A1[m], B0, B1);
                 step32(acc[m][2u * np + 1u], A0[m], A1[m], C0, C1);
             }
@@ -251,36 +350,45 @@ AMP_INLINE void stage_mma(u32 (&acc)[4][2 * NP][2], const u8* st, u32 th, u32 la
 
 // the whole K loop over `stages` stages. wait(s) runs on the leader thread only, before stage s is issued (a CTA
 // barrier follows before anybody issues it): the producer-flag waits.
-template <int NP, class Wait>
-AMP_INLINE void gemm_loop(u32 (&acc)[4][2 * NP][2], u8* sm, const u8* src, u32 gstride, u32 tile, int G, int stages,
-                          const u8* wb, u32 kstride, Wait wait, u32 tid, u32 th, u32 lane, bool leader)
+template <int MW, int NP, int NW, int NS, int KB_PER_STAGE = 2, class Wait>
+AMP_INLINE void gemm_loop_nw(u32 (&acc)[MW][2 * NP][2], u8* sm, const u8* src, u32 gstride, u32 tile, int G, int stages,
+                             const u8* wb, u32 kstride, Wait wait, u32 tid, u32 th, u32 lane, bool leader)
 {
+    constexpr u32 SBYTES = 4096u * (u32)KB_PER_STAGE;
 #pragma unroll
-    for (int s = 0; s < GEMM_NS - 1; ++s) {
+    for (int s = 0; s < NS - 1; ++s) {
         if (s < stages) {
             if (leader) wait(s);
             __syncthreads();
-            stage_issue(sm + s * STAGE_BYTES, src, gstride, tile, G, 2u * (u32)s, tid);
-        } else {
+            stage_issue_nw<NW, KB_PER_STAGE>(sm + s * SBYTES, src, gstride, tile, G, (u32)KB_PER_STAGE * (u32)s, tid);
+        } else if (NS > 2) {
             amp_cp_async_commit();
         }
     }
 #pragma unroll 1
     for (int k = 0; k < stages; ++k) {
-        const int s = k + GEMM_NS - 1;
+        const int s = k + NS - 1;
         if (leader && s < stages) wait(s);
-        amp_cp_async_wait<GEMM_NS - 2>();
+        amp_cp_async_wait<NS - 2>();
         __syncthreads();                                        // stage k landed for all; stage k - 1 consumed by all
-        if (s < stages) stage_issue(sm + (s % GEMM_NS) * STAGE_BYTES, src, gstride, tile, G, 2u * (u32)s, tid);
-        else amp_cp_async_commit();
-        stage_mma<NP>(acc, sm + (k % GEMM_NS) * STAGE_BYTES, th, lane, wb, kstride, 2u * (u32)k);
+        if (s < stages) stage_issue_nw<NW, KB_PER_STAGE>(sm + (s % NS) * SBYTES, src, gstride, tile, G, (u32)KB_PER_STAGE * (u32)s, tid);
+        else if (NS > 2) amp_cp_async_commit();
+        stage_mma_nw<MW, NP, KB_PER_STAGE>(acc, sm + (k % NS) * SBYTES, th, lane, wb, kstride, (u32)KB_PER_STAGE * (u32)k);
     }
 }
 
+template <int NP, class Wait>
+AMP_INLINE void gemm_loop(u32 (&acc)[4][2 * NP][2], u8* sm, const u8* src, u32 gstride, u32 tile, int G, int stages,
+                          const u8* wb, u32 kstride, Wait wait, u32 tid, u32 th, u32 lane, bool leader)
+{
+    gemm_loop_nw<4, NP, 4, GEMM_NS, 2>(acc, sm, src, gstride, tile, G, stages, wb, kstride, wait, tid, th, lane, leader);
+}
+
+AMP_INLINE void fence_acquire() { asm volatile("fence.acquire.gpu;" ::: "memory"); }
 AMP_INLINE void wait_flag(const int* f, int& budget)
 {
     amp_wait_not_negative(f, budget);
-    __threadfence();
+    fence_acquire();
 }
 
 // act-layout word set of one 32-channel block from the f16 accumulators of 4 fragments n0..n0+3 (row r: [0], r+8: [1])
@@ -291,50 +399,48 @@ AMP_INLINE void store_act(u8* dst, const u32 (*c)[2])
 
 // =====================================================================================================================
 // FFN expand: hidden = e4m3(cubic SiLU(x W1^T)), 1024 -> 4096 (ffn-fp8-spec.md 5.3)
-// NPW = B fragment pairs per warp: 4 (NVIDIA's 128-output CTA) or 2 (BRIEF-11 '64': 64 outputs per CTA, grid x twice
-// the runtime's, so a launch fills the GPU in fewer, fuller waves; the two CTAs of a 128-channel group each add 1 to its
-// flag, so the contraction that reads it must wait for >= 1 instead of >= 0: amp_vit_ffn_contract_chained_after64).
-template <bool CHAINED, int NPW = 4>
+// NPW = B fragment pairs per warp: 4 (128-output CTA) or 2 (64-output CTA).
+// NW = warps per CTA: 8 (block 32x8x1, MW = 2 groups/warp) or 4 (block 32x4x1, MW = 4 groups/warp).
+template <bool CHAINED, int NPW = 4, int NW = 8, int NS = EXPAND_NS>
 AMP_INLINE void ffn_expand(const FfnParams& p, u8* sm)
 {
-    constexpr u32 CW = 32u * NPW;                               // outputs per CTA
+    constexpr u32 CW = 32u * (u32)NPW;                          // outputs per CTA
+    constexpr int MW = 8 / (NW / 2);                            // 16-token groups per warp (2 for NW=8, 4 for NW=4)
     const u32 lane = threadIdx.x & 31u, w = threadIdx.y, tid = w * 32u + lane;
     const bool leader = tid == 0u;
     const int N = p.d0 * p.d1, T = tiles_of(N), G = groups_of(N);
     const u32 cg = blockIdx.x / (u32)T, tile = blockIdx.x - cg * (u32)T, th = w >> 1;
     const u32 out0 = cg * CW + (CW / 2u) * (w & 1u);
-    u32 acc[4][2 * NPW][2];
+    u32 acc[MW][2 * NPW][2];
 #pragma unroll
-    for (u32 m = 0; m < 4; ++m)
+    for (u32 m = 0; m < (u32)MW; ++m)
 #pragma unroll
-        for (u32 n = 0; n < 2u * NPW; ++n) acc[m][n][0] = acc[m][n][1] = 0u;
+        for (u32 n = 0; n < 2u * (u32)NPW; ++n) acc[m][n][0] = acc[m][n][1] = 0u;
     int budget = AMP_WAIT_BUDGET_NS;
     const int* pf = CHAINED ? p.p6 : nullptr;
     auto wait = [&](int s) {                                    // x chunk of 128 channels = 2 stages
         if (pf && (s & 1) == 0) wait_flag(pf + tile * 8u + (u32)(s >> 1), budget);
     };
-    gemm_loop<NPW>(acc, sm, p.p0, 16384u, tile, G, 16, p.p3 + WS * out0 * 32u + lane * 16u, WS * 131072u, wait, tid, th, lane, leader);
+    gemm_loop_nw<MW, NPW, NW, NS, 2>(acc, sm, p.p0, 16384u, tile, G, 16, p.p3 + WS * out0 * 32u + lane * 16u,
+                                     WS * 131072u, wait, tid, th, lane, leader);
 
     // cubic SiLU on the f16 accumulator: t = clamp(v, -4, 4); v * fma(t, fma(-0.0559, |t|, 0.4473), 0.8945)
-    const u32 c4 = h2_dup(4.0f), cm4 = h2_dup(-4.0f), ca = h2_dup(0.89453125f), cb = h2_dup(0.447265625f),
-              cc = h2_dup(-0.055908203125f);
+    const u32 ca = h2_dup(0.89453125f), cb = h2_dup(0.447265625f), cc = h2_dup(-0.055908203125f);
 #pragma unroll
-    for (u32 m = 0; m < 4; ++m)
+    for (u32 m = 0; m < (u32)MW; ++m) {
+        const u32 grp = tile * 8u + th * (u32)MW + m;
+        if ((int)grp >= G) continue;
 #pragma unroll
-        for (u32 n = 0; n < 2u * NPW; ++n)
+        for (u32 n = 0; n < 2u * (u32)NPW; ++n)
 #pragma unroll
             for (u32 r = 0; r < 2; ++r) {
                 const u32 v = acc[m][n][r];
-                const u32 t = amp_h2_max(amp_h2_min(v, c4), cm4);
+                const u32 t = amp_h2_xamin(v, 0x44004400u);     // clamp(v, -4.0, 4.0) in 1 instruction
                 const u32 u = amp_h2_fma(cc, amp_h2_abs(t), cb);
                 acc[m][n][r] = amp_h2_mul(v, amp_h2_fma(t, u, ca));
             }
 #pragma unroll
-    for (u32 m = 0; m < 4; ++m) {
-        const u32 grp = tile * 8u + th * 4u + m;
-        if ((int)grp >= G) continue;
-#pragma unroll
-        for (u32 blk = 0; blk < NPW / 2u; ++blk)
+        for (u32 blk = 0; blk < (u32)NPW / 2u; ++blk)
             store_act(p.p2 + (u64)grp * 65536u + ((out0 >> 5) + blk) * 512u + lane * 16u, acc[m] + 4u * blk);
     }
     if (p.p7) {
@@ -349,23 +455,23 @@ AMP_INLINE void ffn_expand(const FfnParams& p, u8* sm)
 
 extern "C" __global__ void __launch_bounds__(128, GEMM_MINB) amp_vit_ffn_expand_publish(const FfnParams p)
 {
-    __shared__ __align__(128) u8 sm[GEMM_NS * STAGE_BYTES];
-    ffn_expand<false>(p, sm);
+    __shared__ __align__(128) u8 sm[EXPAND_NS * STAGE_BYTES];
+    ffn_expand<false, 4, 4, EXPAND_NS>(p, sm);
 }
 extern "C" __global__ void __launch_bounds__(128, GEMM_MINB) amp_vit_ffn_expand_chained(const FfnParams p)
 {
-    __shared__ __align__(128) u8 sm[GEMM_NS * STAGE_BYTES];
-    ffn_expand<true>(p, sm);
+    __shared__ __align__(128) u8 sm[EXPAND_NS * STAGE_BYTES];
+    ffn_expand<true, 4, 4, EXPAND_NS>(p, sm);
 }
 extern "C" __global__ void __launch_bounds__(128, 4) amp_vit_ffn_expand64_publish(const FfnParams p)
 {
-    __shared__ __align__(128) u8 sm[GEMM_NS * STAGE_BYTES];
-    ffn_expand<false, 2>(p, sm);
+    __shared__ __align__(128) u8 sm[EXPAND_NS * STAGE_BYTES];
+    ffn_expand<false, 2, 4, EXPAND_NS>(p, sm);
 }
 extern "C" __global__ void __launch_bounds__(128, 4) amp_vit_ffn_expand64_chained(const FfnParams p)
 {
-    __shared__ __align__(128) u8 sm[GEMM_NS * STAGE_BYTES];
-    ffn_expand<true, 2>(p, sm);
+    __shared__ __align__(128) u8 sm[EXPAND_NS * STAGE_BYTES];
+    ffn_expand<true, 2, 4, EXPAND_NS>(p, sm);
 }
 
 // =====================================================================================================================
@@ -373,19 +479,21 @@ extern "C" __global__ void __launch_bounds__(128, 4) amp_vit_ffn_expand64_chaine
 // out = e4m3(f16(f16(f16(a0 + a1) + a2) + a3)), a0 seeded with f16(f16(skip) * gain) (ffn-fp8-spec.md 4.4, 5.3;
 // abi.md 5.3, 7.3). Same 72-byte block: p0 input, p1 skip, p2 out, p3 record (matrix, gain), p4 counter, p5 scratch,
 // p6 producer flags, p7 own flags.
-template <bool PROJ, bool PUBLISH, int EXPAND_READY = 0>
+template <bool PROJ, bool PUBLISH, int EXPAND_READY = 0, int NW = 8, int NS = 2, int KB_PER_STAGE = 2>
 AMP_INLINE void merge_body(const FfnParams& p, u8* sm)
 {
     constexpr u32 KBQ = PROJ ? 8u : 32u;
+    constexpr int MW = 8 / (NW / 2);                            // 2 groups/warp for NW=8
+    constexpr u32 SBYTES = 4096u * (u32)KB_PER_STAGE;
     const u32 lane = threadIdx.x & 31u, w = threadIdx.y, tid = w * 32u + lane, t = lane & 3u;
     const bool leader = tid == 0u;
     const int N = p.d0 * p.d1, T = tiles_of(N), G = groups_of(N);
     const u32 cg = blockIdx.x / (u32)T, tile = blockIdx.x - cg * (u32)T, z = blockIdx.z, th = w >> 1;
     const u32 out0 = cg * 128u + 64u * (w & 1u);
     const u8* gain = p.p3 + WS * (PROJ ? 1048576u : 4194304u);
-    u32 acc[4][8][2];
+    u32 acc[MW][8][2];
 #pragma unroll
-    for (u32 m = 0; m < 4; ++m)
+    for (u32 m = 0; m < (u32)MW; ++m)
 #pragma unroll
         for (u32 n = 0; n < 8; ++n) acc[m][n][0] = acc[m][n][1] = 0u;
     int budget = AMP_WAIT_BUDGET_NS;
@@ -393,9 +501,13 @@ AMP_INLINE void merge_body(const FfnParams& p, u8* sm)
     auto wait = [&](int s) {
         if (!pf) return;
         if (PROJ) {                                             // attention flags, one per input K block (head)
-            wait_flag(pf + tile * 32u + 8u * z + 2u * (u32)s, budget);
-            wait_flag(pf + tile * 32u + 8u * z + 2u * (u32)s + 1u, budget);
-        } else if ((s & 1) == 0) {                              // expand flags, one per 128 hidden channels
+            if (KB_PER_STAGE == 1) {
+                wait_flag(pf + tile * 32u + 8u * z + (u32)s, budget);
+            } else {
+                wait_flag(pf + tile * 32u + 8u * z + 2u * (u32)s, budget);
+                wait_flag(pf + tile * 32u + 8u * z + 2u * (u32)s + 1u, budget);
+            }
+        } else if ((s & 1) == 0) {                              // expand flags, one per 128 hidden channels (2 stages of 2 KB)
             if (EXPAND_READY) { amp_wait_at_least(pf + tile * 32u + 8u * z + (u32)(s >> 1), EXPAND_READY, budget); __threadfence(); }
             else wait_flag(pf + tile * 32u + 8u * z + (u32)(s >> 1), budget);
         }
@@ -404,34 +516,97 @@ AMP_INLINE void merge_body(const FfnParams& p, u8* sm)
     const u8* src = p.p0 + z * KBQ * 512u;
     const u32 gstride = PROJ ? 16384u : 65536u;
     const u8* wb = p.p3 + WS * ((u64)z * KBQ * 32768u + out0 * 32u) + lane * 16u;
-    const int stages = (int)KBQ / 2;
+    const int stages = (int)KBQ / KB_PER_STAGE;
+#if NR_NATIVE_FP8
+    if (PROJ && KB_PER_STAGE == 1 && NS == 2) {
+        // Projection (KBQ=8, 1 head/stage): compute stage k immediately without stalling on head k+1,
+        // overlapping global weight loads for head k with cp.async of head k's activations (matches NVIDIA abi.md 5.3).
+        if (leader) wait(0);
+        __syncthreads();
+        stage_issue_nw<NW, 1>(sm, src, gstride, tile, G, 0u, tid);
+        if (z == 0u) {
 #pragma unroll
-    for (int s = 0; s < GEMM_NS - 1; ++s) {
+            for (u32 blk = 0; blk < 2; ++blk) {
+                const u32 n0 = 4u * blk;
+                u32 gp[4];
+#pragma unroll
+                for (u32 j = 0; j < 4; ++j) gp[j] = __ldg((const u32*)(gain + 2u * (out0 + 8u * (n0 + j) + 2u * t)));
+#pragma unroll
+                for (u32 m = 0; m < (u32)MW; ++m) {
+                    const u32 grp = tile * 8u + th * (u32)MW + m;
+                    if ((int)grp >= G) continue;
+                    const amp_v4 sk = amp_load_cg(p.p1 + (u64)grp * 16384u + ((out0 >> 5) + blk) * 512u + lane * 16u);
+                    u32 r0[2], r1[2], r2[2], r3[2];
+                    amp_e4m3x4_to_h2x2_finite(sk.x, r0[0], r0[1]);
+                    amp_e4m3x4_to_h2x2_finite(sk.y, r1[0], r1[1]);
+                    amp_e4m3x4_to_h2x2_finite(sk.z, r2[0], r2[1]);
+                    amp_e4m3x4_to_h2x2_finite(sk.w, r3[0], r3[1]);
+                    acc[m][n0 + 0u][0] = amp_h2_mul(r0[0], gp[0]); acc[m][n0 + 0u][1] = amp_h2_mul(r1[0], gp[0]);
+                    acc[m][n0 + 1u][0] = amp_h2_mul(r0[1], gp[1]); acc[m][n0 + 1u][1] = amp_h2_mul(r1[1], gp[1]);
+                    acc[m][n0 + 2u][0] = amp_h2_mul(r2[0], gp[2]); acc[m][n0 + 2u][1] = amp_h2_mul(r3[0], gp[2]);
+                    acc[m][n0 + 3u][0] = amp_h2_mul(r2[1], gp[3]); acc[m][n0 + 3u][1] = amp_h2_mul(r3[1], gp[3]);
+                }
+            }
+        }
+        amp_v4 wcur[4];
+#pragma unroll
+        for (u32 n = 0; n < 4; ++n) wcur[n] = amp_load_nc(wb + n * 512u);
+#pragma unroll 1
+        for (int k = 0; k < stages; ++k) {
+            amp_cp_async_wait<0>();
+            __syncthreads();
+            const u8* st = sm + (k & 1) * SBYTES;
+            amp_v4 input[MW];
+#pragma unroll
+            for (u32 row = 0; row < (u32)MW; ++row)
+                input[row] = *(const amp_v4*)(st + (th * (u32)MW + row) * 512u + lane * 16u);
+#pragma unroll
+            for (u32 n = 0; n < 4; ++n) {
+#pragma unroll
+                for (u32 row = 0; row < (u32)MW; ++row) {
+                    mma_e4m3(acc[row][2u * n], input[row], wcur[n].x, wcur[n].y);
+                    mma_e4m3(acc[row][2u * n + 1u], input[row], wcur[n].z, wcur[n].w);
+                }
+            }
+            if (k + 1 < stages) {
+                if (leader) wait(k + 1);
+                __syncthreads();
+                stage_issue_nw<NW, 1>(sm + ((k + 1) & 1) * SBYTES, src, gstride, tile, G, (u32)(k + 1), tid);
+                const u8* wn = wb + (u64)(k + 1) * (WS * 32768u);
+#pragma unroll
+                for (u32 n = 0; n < 4; ++n) wcur[n] = amp_load_nc(wn + n * 512u);
+            }
+        }
+    } else
+#endif
+    {
+#pragma unroll
+    for (int s = 0; s < NS - 1; ++s) {
         if (s < stages) {
             if (leader) wait(s);
             __syncthreads();
-            stage_issue(sm + s * STAGE_BYTES, src, gstride, tile, G, 2u * (u32)s, tid);
-        } else {
+            stage_issue_nw<NW, KB_PER_STAGE>(sm + s * SBYTES, src, gstride, tile, G, (u32)KB_PER_STAGE * (u32)s, tid);
+        } else if (NS > 2) {
             amp_cp_async_commit();
         }
     }
     if (z == 0u) {                                              // seed: f16(skip) * gain pairs, NVIDIA's mul.f16x2
 #pragma unroll
-        for (u32 m = 0; m < 4; ++m) {
-            const u32 grp = tile * 8u + th * 4u + m;
-            if ((int)grp >= G) continue;
+        for (u32 blk = 0; blk < 2; ++blk) {
+            const u32 n0 = 4u * blk;
+            u32 gp[4];
 #pragma unroll
-            for (u32 blk = 0; blk < 2; ++blk) {
+            for (u32 j = 0; j < 4; ++j) gp[j] = __ldg((const u32*)(gain + 2u * (out0 + 8u * (n0 + j) + 2u * t)));
+#pragma unroll
+            for (u32 m = 0; m < (u32)MW; ++m) {
+                const u32 grp = tile * 8u + th * (u32)MW + m;
+                if ((int)grp >= G) continue;
                 const amp_v4 sk = amp_load_cg(p.p1 + (u64)grp * 16384u + ((out0 >> 5) + blk) * 512u + lane * 16u);
                 u32 r0[2], r1[2], r2[2], r3[2];                 // [frag pair half]: words x (row r), y (r+8), z, w
                 amp_e4m3x4_to_h2x2_finite(sk.x, r0[0], r0[1]);
                 amp_e4m3x4_to_h2x2_finite(sk.y, r1[0], r1[1]);
                 amp_e4m3x4_to_h2x2_finite(sk.z, r2[0], r2[1]);
                 amp_e4m3x4_to_h2x2_finite(sk.w, r3[0], r3[1]);
-                const u32 n0 = 4u * blk;
-                u32 gp[4];
-#pragma unroll
-                for (u32 j = 0; j < 4; ++j) gp[j] = *(const u32*)(gain + 2u * (out0 + 8u * (n0 + j) + 2u * t));
                 acc[m][n0 + 0u][0] = amp_h2_mul(r0[0], gp[0]); acc[m][n0 + 0u][1] = amp_h2_mul(r1[0], gp[0]);
                 acc[m][n0 + 1u][0] = amp_h2_mul(r0[1], gp[1]); acc[m][n0 + 1u][1] = amp_h2_mul(r1[1], gp[1]);
                 acc[m][n0 + 2u][0] = amp_h2_mul(r2[0], gp[2]); acc[m][n0 + 2u][1] = amp_h2_mul(r3[0], gp[2]);
@@ -441,27 +616,28 @@ AMP_INLINE void merge_body(const FfnParams& p, u8* sm)
     }
 #pragma unroll 1
     for (int k = 0; k < stages; ++k) {
-        const int s = k + GEMM_NS - 1;
+        const int s = k + NS - 1;
         if (leader && s < stages) wait(s);
-        amp_cp_async_wait<GEMM_NS - 2>();
+        amp_cp_async_wait<NS - 2>();
         __syncthreads();
-        if (s < stages) stage_issue(sm + (s % GEMM_NS) * STAGE_BYTES, src, gstride, tile, G, 2u * (u32)s, tid);
-        else amp_cp_async_commit();
-        stage_mma<4>(acc, sm + (k % GEMM_NS) * STAGE_BYTES, th, lane, wb, WS * 32768u, 2u * (u32)k);
+        if (s < stages) stage_issue_nw<NW, KB_PER_STAGE>(sm + (s % NS) * SBYTES, src, gstride, tile, G, (u32)KB_PER_STAGE * (u32)s, tid);
+        else if (NS > 2) amp_cp_async_commit();
+        stage_mma_nw<MW, 4, KB_PER_STAGE>(acc, sm + (k % NS) * SBYTES, th, lane, wb, WS * 32768u, (u32)KB_PER_STAGE * (u32)k);
+    }
     }
 
-    // merge in z order behind the counter: 0 stores, 1 and 2 add (scalar f16x2 reductions), 3 adds and stores e4m3
+    // merge in z order behind the counter: 0 stores, 1 and 2 add (v4 f16x2 on sm_90+, scalar on sm_86/89), 3 adds and stores e4m3
     const u32 idx = tile * 8u + cg;
     if (z > 0u) {
         if (leader) {
             amp_wait_at_least(p.p4 + idx, (int)z - 1, budget);
-            __threadfence();
+            fence_acquire();
         }
         __syncthreads();
     }
 #pragma unroll
-    for (u32 m = 0; m < 4; ++m) {
-        const u32 grp = tile * 8u + th * 4u + m;
+    for (u32 m = 0; m < (u32)MW; ++m) {
+        const u32 grp = tile * 8u + th * (u32)MW + m;
         if ((int)grp >= G) continue;
         u8* region = p.p5 + (u64)grp * 32768u + (out0 >> 4) * 512u + lane * 16u;    // 16 outputs per 512 B
 #pragma unroll
@@ -472,8 +648,7 @@ AMP_INLINE void merge_body(const FfnParams& p, u8* sm)
             if (z == 0u) {
                 st_v4((u8*)cell, a[0], a[1], b[0], b[1]);
             } else if (z < 3u) {
-                amp_red_add_h2(cell + 0, a[0]); amp_red_add_h2(cell + 1, a[1]);
-                amp_red_add_h2(cell + 2, b[0]); amp_red_add_h2(cell + 3, b[1]);
+                red_add_h2_v4(cell, a[0], a[1], b[0], b[1]);
             } else {
                 const amp_v4 v = amp_load_cg(cell);
                 a[0] = amp_h2_add(v.x, a[0]); a[1] = amp_h2_add(v.y, a[1]);
@@ -496,32 +671,32 @@ AMP_INLINE void merge_body(const FfnParams& p, u8* sm)
 
 extern "C" __global__ void __launch_bounds__(128, GEMM_MINB) amp_vit_ffn_contract_chained(const FfnParams p)
 {
-    __shared__ __align__(128) u8 sm[GEMM_NS * STAGE_BYTES];
-    merge_body<false, true>(p, sm);
+    __shared__ __align__(128) u8 sm[CONTRACT_NS * STAGE_BYTES];
+    merge_body<false, true, 0, 4, CONTRACT_NS, 2>(p, sm);
 }
 extern "C" __global__ void __launch_bounds__(128, GEMM_MINB) amp_vit_ffn_contract_chained_after64(const FfnParams p)
 {
-    __shared__ __align__(128) u8 sm[GEMM_NS * STAGE_BYTES];
-    merge_body<false, true, 1>(p, sm);
+    __shared__ __align__(128) u8 sm[CONTRACT_NS * STAGE_BYTES];
+    merge_body<false, true, 1, 4, CONTRACT_NS, 2>(p, sm);
 }
-extern "C" __global__ void __launch_bounds__(128, GEMM_MINB) amp_vit_projection_chained(const FfnParams p)
+extern "C" __global__ void __launch_bounds__(32 * PROJ_NW, PROJ_MINB) amp_vit_projection_chained(const FfnParams p)
 {
-    __shared__ __align__(128) u8 sm[GEMM_NS * STAGE_BYTES];
-    merge_body<true, true>(p, sm);
+    __shared__ __align__(128) u8 sm[PROJ_NS * PROJ_KB * STAGE1_BYTES];
+    merge_body<true, true, 0, PROJ_NW, PROJ_NS, PROJ_KB>(p, sm);
 }
-extern "C" __global__ void __launch_bounds__(128, GEMM_MINB) amp_vit_projection_wait(const FfnParams p)
+extern "C" __global__ void __launch_bounds__(32 * PROJ_NW, PROJ_MINB) amp_vit_projection_wait(const FfnParams p)
 {
-    __shared__ __align__(128) u8 sm[GEMM_NS * STAGE_BYTES];
-    merge_body<true, false>(p, sm);
+    __shared__ __align__(128) u8 sm[PROJ_NS * PROJ_KB * STAGE1_BYTES];
+    merge_body<true, false, 0, PROJ_NW, PROJ_NS, PROJ_KB>(p, sm);
 }
 
 // =====================================================================================================================
 // QKV (abi.md 5.1, 7.1): CTA (tile, cg = heads 2 cg, 2 cg + 1, z = input K half); warp (head 2 cg + (w & 1), tokens
 // 64 (w >> 1) ..) x 96 outputs (q, k, v of the head: fragments 0-3, 4-7, 8-11). z = 0 stores its f16 partials to the
 // scratch, z = 1 adds them and normalises: K = e4m3(k n(k)), Q = e4m3(((q n(q)) sqrt32) temperature), V = e4m3(v).
-extern "C" __global__ void __launch_bounds__(128, 2) amp_vit_qkv_chained(const QkvParams p)
+extern "C" __global__ void __launch_bounds__(128, QKV_MINB) amp_vit_qkv_chained(const QkvParams p)
 {
-    __shared__ __align__(128) u8 sm[GEMM_NS * STAGE_BYTES];
+    __shared__ __align__(128) u8 sm[QKV_NS * QKV_KB * STAGE1_BYTES];
     const u32 lane = threadIdx.x & 31u, w = threadIdx.y, tid = w * 32u + lane;
     const bool leader = tid == 0u;
     const int N = p.d0 * p.d1, T = tiles_of(N), G = groups_of(N);
@@ -534,11 +709,13 @@ extern "C" __global__ void __launch_bounds__(128, 2) amp_vit_qkv_chained(const Q
         for (u32 n = 0; n < 12; ++n) acc[m][n][0] = acc[m][n][1] = 0u;
     int budget = AMP_WAIT_BUDGET_NS;
     const int* pf = p.pflags;
-    auto wait = [&](int s) {                                    // contract flags, one per 128 input channels
-        if (pf && (s & 1) == 0) wait_flag(pf + tile * 8u + 4u * z + (u32)(s >> 1), budget);
+    auto wait = [&](int s) {                                    // contract flags, one per 128 input channels (4 K-blocks)
+        constexpr int SPER = 4 / QKV_KB;
+        if (pf && (s % SPER) == 0) wait_flag(pf + tile * 8u + 4u * z + (u32)(s / SPER), budget);
     };
     const u8* wb = p.w + WS * (128u + (u64)(16u * z) * 98304u + (6u * head) * 512u) + lane * 16u;
-    gemm_loop<6>(acc, sm, p.x + z * 16u * 512u, 16384u, tile, G, 8, wb, WS * 98304u, wait, tid, th, lane, leader);
+    gemm_loop_nw<4, 6, 4, QKV_NS, QKV_KB>(acc, sm, p.x + z * 16u * 512u, 16384u, tile, G, 16 / QKV_KB, wb, WS * 98304u,
+                                          wait, tid, th, lane, leader);
 
     const u32 idx = tile * 16u + cg;
     const u64 region = (u64)G * 32768u;
@@ -560,7 +737,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) amp_vit_qkv_chained(const Q
     } else {
         if (leader) {
             amp_wait_at_least(p.counter + idx, 0, budget);
-            __threadfence();
+            fence_acquire();
         }
         __syncthreads();
         const u32 floor_h = h2_dup(__uint_as_float(FLOOR_BITS));
@@ -602,19 +779,28 @@ extern "C" __global__ void __launch_bounds__(128, 2) amp_vit_qkv_chained(const Q
                             S = amp_h2_add(S, h2_swap(S));
                             nrm[qk][r] = rsqrt_h2(amp_h2_max(S, floor_h));
                         }
-                    u32 Q[4][2], K[4][2];
-#pragma unroll
-                    for (u32 n = 0; n < 4; ++n)
-#pragma unroll
-                        for (u32 r = 0; r < 2; ++r) {
-                            Q[n][r] = amp_h2_mul(amp_h2_mul(amp_h2_mul(acc[m][n][r], nrm[0][r]), sq32), temp);
-                            K[n][r] = amp_h2_mul(acc[m][4u + n][r], nrm[1][r]);
-                        }
-                    // Q: act layout; K: key layout (words: {N0 r, N1 r}, {N2 r, N3 r}, {N0 r+8, N1 r+8}, {N2 r+8, N3 r+8})
-                    st_v4(p.q + (u64)grp * 16384u + head * 512u + lane * 16u,
-                          e8w(Q[0][0], Q[1][0]), e8w(Q[0][1], Q[1][1]), e8w(Q[2][0], Q[3][0]), e8w(Q[2][1], Q[3][1]));
-                    st_v4(p.k + (u64)grp * 16384u + head * 512u + lane * 16u,
-                          e8w(K[0][0], K[1][0]), e8w(K[2][0], K[3][0]), e8w(K[0][1], K[1][1]), e8w(K[2][1], K[3][1]));
+                    // Q: act layout; store Q before computing K so Q/K live ranges do not overlap
+                    {
+                        u32 q00 = amp_h2_mul(amp_h2_mul(amp_h2_mul(acc[m][0][0], nrm[0][0]), sq32), temp);
+                        u32 q10 = amp_h2_mul(amp_h2_mul(amp_h2_mul(acc[m][1][0], nrm[0][0]), sq32), temp);
+                        u32 q01 = amp_h2_mul(amp_h2_mul(amp_h2_mul(acc[m][0][1], nrm[0][1]), sq32), temp);
+                        u32 q11 = amp_h2_mul(amp_h2_mul(amp_h2_mul(acc[m][1][1], nrm[0][1]), sq32), temp);
+                        u32 q20 = amp_h2_mul(amp_h2_mul(amp_h2_mul(acc[m][2][0], nrm[0][0]), sq32), temp);
+                        u32 q30 = amp_h2_mul(amp_h2_mul(amp_h2_mul(acc[m][3][0], nrm[0][0]), sq32), temp);
+                        u32 q21 = amp_h2_mul(amp_h2_mul(amp_h2_mul(acc[m][2][1], nrm[0][1]), sq32), temp);
+                        u32 q31 = amp_h2_mul(amp_h2_mul(amp_h2_mul(acc[m][3][1], nrm[0][1]), sq32), temp);
+                        st_v4(p.q + (u64)grp * 16384u + head * 512u + lane * 16u,
+                              e8w(q00, q10), e8w(q01, q11), e8w(q20, q30), e8w(q21, q31));
+                    }
+                    // K: key layout (words: {N0 r, N1 r}, {N2 r, N3 r}, {N0 r+8, N1 r+8}, {N2 r+8, N3 r+8})
+                    {
+                        u32 k00 = amp_h2_mul(acc[m][4][0], nrm[1][0]), k10 = amp_h2_mul(acc[m][5][0], nrm[1][0]);
+                        u32 k20 = amp_h2_mul(acc[m][6][0], nrm[1][0]), k30 = amp_h2_mul(acc[m][7][0], nrm[1][0]);
+                        u32 k01 = amp_h2_mul(acc[m][4][1], nrm[1][1]), k11 = amp_h2_mul(acc[m][5][1], nrm[1][1]);
+                        u32 k21 = amp_h2_mul(acc[m][6][1], nrm[1][1]), k31 = amp_h2_mul(acc[m][7][1], nrm[1][1]);
+                        st_v4(p.k + (u64)grp * 16384u + head * 512u + lane * 16u,
+                              e8w(k00, k10), e8w(k20, k30), e8w(k01, k11), e8w(k21, k31));
+                    }
                 }
                 // V transposed per 8 x 8 (warp-wide: executed whether or not this group exists; G is even, so the pair
                 // of groups of one 32-token block is either complete or absent)
@@ -656,14 +842,13 @@ extern "C" __global__ void __launch_bounds__(128, 2) amp_vit_qkv_chained(const Q
 // MW = 16-query groups per warp: 4 (NVIDIA's CTA: two 128-query tiles, grid (32, ceil(T / 2))) or 2 (BRIEF-11 '1t': one
 // tile per CTA, grid (32, T): twice the CTAs, so small token counts fill the GPU; the K / V of a head is read twice as often).
 template <u32 MW>
-AMP_INLINE void att_body(const AttParams& p, u8 (*sm_kv)[4096 * ATT_SG], const u32 y)
+AMP_INLINE void att_body(const AttParams& p, u8 (*sm_kv)[4096 * ATT_SG], const u32 head, const u32 y)
 {
     constexpr u32 TPC = MW / 2u;                                // 128-query tiles per CTA
     const u32 lane = threadIdx.x & 31u, w = threadIdx.y, g = lane >> 2, t = lane & 3u;
     const u32 tid = w * 32u + lane;
     const bool leader = tid == 0u;
     const int N = p.d0 * p.d1, T = tiles_of(N), G = groups_of(N), KG = (N - 1) / 64 + 1;
-    const u32 head = blockIdx.x;
     int budget = AMP_WAIT_BUDGET_NS;
     if ((int)(TPC * y) >= T) return;                            // grid y rounded up past the last tile (whole CTA)
 
@@ -671,19 +856,9 @@ AMP_INLINE void att_body(const AttParams& p, u8 (*sm_kv)[4096 * ATT_SG], const u
         if (leader) {
             for (int tt = 0; tt < min(ATT_SG, T); ++tt) amp_wait_not_negative(p.pflags + tt * 16 + (head >> 1), budget);
             for (int tt = TPC * (int)y; tt < min(TPC * (int)y + TPC, T); ++tt) amp_wait_not_negative(p.pflags + tt * 16 + (head >> 1), budget);
-            __threadfence();
+            fence_acquire();
         }
         __syncthreads();
-    }
-    // Q: the f16 A fragments (two k16 steps) of the warp's four 16-query groups
-    u32 QA0[MW][4], QA1[MW][4];
-#pragma unroll
-    for (u32 m = 0; m < MW; ++m) {
-        const u32 grp = (4u * MW) * y + MW * w + m;
-        amp_v4 v = {0u, 0u, 0u, 0u};
-        if ((int)grp < G) v = amp_load_cg(p.q + (u64)grp * 16384u + head * 512u + lane * 16u);
-        const u32 a8[4] = {v.x, v.y, v.z, v.w};
-        frag_a(a8, QA0[m], QA1[m]);
     }
 
     const int NS = (KG + ATT_SG - 1) / ATT_SG;
@@ -706,13 +881,36 @@ AMP_INLINE void att_body(const AttParams& p, u8 (*sm_kv)[4096 * ATT_SG], const u
         }
         amp_cp_async_commit();
     };
+    // Kick off stages 0 & 1 before loading Q so cp.async overlaps with Q global loads
     issue(0, 0u);
     if (NS > 1) issue(1, 1u);
 
-    u32 den[MW / 2];                                                 // f16 pair (both halves equal) of row (set, t)
+#if NR_NATIVE_FP8
+    // Q: native e4m3 A fragments (m16n8k32) of the warp's 16-query groups
+    amp_v4 QA[MW];
+#pragma unroll
+    for (u32 m = 0; m < MW; ++m) {
+        const u32 grp = (4u * MW) * y + MW * w + m;
+        QA[m] = amp_v4{0u, 0u, 0u, 0u};
+        if ((int)grp < G) QA[m] = amp_load_cg(p.q + (u64)grp * 16384u + head * 512u + lane * 16u);
+    }
+#else
+    // Q: the f16 A fragments (two k16 steps) of the warp's four 16-query groups
+    u32 QA0[MW][4], QA1[MW][4];
+#pragma unroll
+    for (u32 m = 0; m < MW; ++m) {
+        const u32 grp = (4u * MW) * y + MW * w + m;
+        amp_v4 v = {0u, 0u, 0u, 0u};
+        if ((int)grp < G) v = amp_load_cg(p.q + (u64)grp * 16384u + head * 512u + lane * 16u);
+        const u32 a8[4] = {v.x, v.y, v.z, v.w};
+        frag_a(a8, QA0[m], QA1[m]);
+    }
+#endif
+
+    u32 den[MW / 2];                                            // f16 pair (both halves equal) of row (set, t)
 #pragma unroll
     for (u32 i = 0; i < MW / 2; ++i) den[i] = 0u;
-    u32 acc[MW][4][2];                                           // f16 accumulators [m][dims 8 f][row half]
+    u32 acc[MW][4][2];                                          // f16 accumulators [m][dims 8 f][row half]
 #pragma unroll
     for (u32 m = 0; m < MW; ++m)
 #pragma unroll
@@ -727,7 +925,99 @@ AMP_INLINE void att_body(const AttParams& p, u8 (*sm_kv)[4096 * ATT_SG], const u
             if (s * ATT_SG + u >= KG) break;
             const u8* ks_ = sm_kv[stage] + u * 4096;
             const u8* vs_ = ks_ + 2048u;
-            u32 S[MW][8][2];                                     // logits [m][key fragment n][row half], f16 pairs
+#if NR_NATIVE_FP8
+            // Single-pass over all MW query groups: reads each K and V vector from smem only ONCE per key group
+            // (ATT_MINB=2 gives full 255-reg headroom; at 4K attention has only 288 CTAs = 1.7 CTAs/SM on RTX 5090).
+            u32 S[MW][8][2];
+#pragma unroll
+            for (u32 jj = 0; jj < 4; ++jj) {
+                const amp_v4 kv = *(const amp_v4*)(ks_ + jj * 512u + lane * 16u);
+#pragma unroll
+                for (u32 m = 0; m < MW; ++m) {
+                    mma_e4m3_z(S[m][2u * jj], QA[m], kv.x, kv.y);
+                    mma_e4m3_z(S[m][2u * jj + 1u], QA[m], kv.z, kv.w);
+                }
+            }
+#if ATT_SEL
+            const bool b1 = (t & 1u) != 0u, b2 = (t & 2u) != 0u;
+#endif
+            amp_v4 P[MW][2];
+#pragma unroll
+            for (u32 set = 0; set < MW / 2; ++set) {
+                u32 x[4];
+#pragma unroll
+                for (u32 ms = 0; ms < 2; ++ms) {
+                    const u32 m = 2u * set + ms;
+#pragma unroll
+                    for (u32 r = 0; r < 2; ++r) {
+#pragma unroll
+                        for (u32 n = 0; n < 8; ++n) {
+                            u32 v = amp_h2_fma(S[m][n][r], 0x2DBB2DBBu, 0x3ED63ED6u);
+                            v = amp_h2_min(amp_h2_max(v, 0x3DC23DC2u), 0x3FE93FE9u);
+                            S[m][n][r] = (v << 4) + 0x3FFC4000u;
+                        }
+                        x[ms * 2u + r] = amp_h2_add(amp_h2_add(amp_h2_add(amp_h2_add(S[m][0][r], S[m][1][r]),
+                                                                          amp_h2_add(S[m][2][r], S[m][3][r])),
+                                                               amp_h2_add(S[m][4][r], S[m][5][r])),
+                                                    amp_h2_add(S[m][6][r], S[m][7][r]));
+                    }
+#pragma unroll
+                    for (u32 kh = 0; kh < 2; ++kh) {
+                        const u32 n = 4u * kh;
+                        P[m][kh] = amp_v4{
+                            amp_native_e4m3x4(S[m][n][0], S[m][n + 1u][0]),
+                            amp_native_e4m3x4(S[m][n][1], S[m][n + 1u][1]),
+                            amp_native_e4m3x4(S[m][n + 2u][0], S[m][n + 3u][0]),
+                            amp_native_e4m3x4(S[m][n + 2u][1], S[m][n + 3u][1])
+                        };
+                    }
+                }
+                u32 term[4];
+#if ATT_SEL
+#pragma unroll
+                for (u32 k = 0; k < 4; ++k) {
+                    const bool s1 = b1 != ((k & 1u) != 0u), s2 = b2 != ((k & 2u) != 0u);
+                    const u32 lo = s1 ? x[1] : x[0], hi = s1 ? x[3] : x[2];
+                    const u32 send = s2 ? hi : lo;
+                    term[k] = k ? __shfl_xor_sync(0xffffffffu, send, k) : send;
+                }
+                u32 by[4];
+#pragma unroll
+                for (u32 s2 = 0; s2 < 4; ++s2) {
+                    const bool p1 = b1 != ((s2 & 1u) != 0u), p2 = b2 != ((s2 & 2u) != 0u);
+                    const u32 lo = p1 ? term[1] : term[0], hi = p1 ? term[3] : term[2];
+                    by[s2] = p2 ? hi : lo;
+                }
+#else
+#pragma unroll
+                for (u32 k = 0; k < 4; ++k) {
+                    const u32 send = (t ^ k) == 0u ? x[0] : (t ^ k) == 1u ? x[1] : (t ^ k) == 2u ? x[2] : x[3];
+                    term[k] = k ? __shfl_xor_sync(0xffffffffu, send, k) : send;
+                }
+                u32 by[4];
+#pragma unroll
+                for (u32 s2 = 0; s2 < 4; ++s2) {
+                    const u32 k = s2 ^ t;
+                    by[s2] = k == 0u ? term[0] : k == 1u ? term[1] : k == 2u ? term[2] : term[3];
+                }
+#endif
+                const u32 sum = amp_h2_add(amp_h2_add(amp_h2_add(by[0], by[1]), by[2]), by[3]);
+                den[set] = amp_h2_add(den[set], amp_h2_add(sum, h2_swap(sum)));
+            }
+#pragma unroll
+            for (u32 kh = 0; kh < 2; ++kh) {
+#pragma unroll
+                for (u32 sl = 0; sl < 2; ++sl) {
+                    const amp_v4 vv = *(const amp_v4*)(vs_ + (kh * 2u + sl) * 512u + lane * 16u);
+#pragma unroll
+                    for (u32 m = 0; m < MW; ++m) {
+                        mma_e4m3(acc[m][2u * sl], P[m][kh], vv.x, vv.y);
+                        mma_e4m3(acc[m][2u * sl + 1u], P[m][kh], vv.z, vv.w);
+                    }
+                }
+            }
+#else
+            u32 S[MW][8][2];                                    // logits [m][key fragment n][row half], f16 pairs
 #pragma unroll
             for (u32 jj = 0; jj < 4; ++jj) {
                 const amp_v4 kv = *(const amp_v4*)(ks_ + jj * 512u + lane * 16u);
@@ -743,28 +1033,47 @@ AMP_INLINE void att_body(const AttParams& p, u8 (*sm_kv)[4096 * ATT_SG], const u
                     step32(S[m][2u * jj + 1u], QA0[m], QA1[m], C0, C1);
                 }
             }
-            // the network's exponential: fma, clamp, mantissa << 4 read as a float16
-            u32 X[2 * MW];                                           // row partial sums [m * 2 + r] (keys 8 n + 2 t + e)
-#pragma unroll
-            for (u32 m = 0; m < MW; ++m)
-#pragma unroll
-                for (u32 r = 0; r < 2; ++r) {
-#pragma unroll
-                    for (u32 n = 0; n < 8; ++n) {
-                        u32 x = amp_h2_fma(S[m][n][r], 0x2DBB2DBBu, 0x3ED63ED6u);
-                        x = amp_h2_min(amp_h2_max(x, 0x3DC23DC2u), 0x3FE93FE9u);
-                        S[m][n][r] = (x << 4) + 0x3FFC4000u;
-                    }
-                    X[m * 2u + r] = amp_h2_add(amp_h2_add(amp_h2_add(amp_h2_add(S[m][0][r], S[m][1][r]),
-                                                                     amp_h2_add(S[m][2][r], S[m][3][r])),
-                                                          amp_h2_add(S[m][4][r], S[m][5][r])),
-                                               amp_h2_add(S[m][6][r], S[m][7][r]));
-                }
-            // the four lanes t in order ((t0 + t1) + t2) + t3: lane t ends with row index t of each set of four
+            // the network's exponential + row partial sums + exact ((t0+t1)+t2)+t3 denominator reduction per set of 2 groups
+#if ATT_SEL
+            const bool b1 = (t & 1u) != 0u, b2 = (t & 2u) != 0u;
+#endif
 #pragma unroll
             for (u32 set = 0; set < MW / 2; ++set) {
-                const u32* x = X + 4u * set;
+                u32 x[4];
+#pragma unroll
+                for (u32 ms = 0; ms < 2; ++ms) {
+                    const u32 m = 2u * set + ms;
+#pragma unroll
+                    for (u32 r = 0; r < 2; ++r) {
+#pragma unroll
+                        for (u32 n = 0; n < 8; ++n) {
+                            u32 v = amp_h2_fma(S[m][n][r], 0x2DBB2DBBu, 0x3ED63ED6u);
+                            v = amp_h2_min(amp_h2_max(v, 0x3DC23DC2u), 0x3FE93FE9u);
+                            S[m][n][r] = (v << 4) + 0x3FFC4000u;
+                        }
+                        x[ms * 2u + r] = amp_h2_add(amp_h2_add(amp_h2_add(amp_h2_add(S[m][0][r], S[m][1][r]),
+                                                                          amp_h2_add(S[m][2][r], S[m][3][r])),
+                                                               amp_h2_add(S[m][4][r], S[m][5][r])),
+                                                    amp_h2_add(S[m][6][r], S[m][7][r]));
+                    }
+                }
                 u32 term[4];
+#if ATT_SEL
+#pragma unroll
+                for (u32 k = 0; k < 4; ++k) {
+                    const bool s1 = b1 != ((k & 1u) != 0u), s2 = b2 != ((k & 2u) != 0u);
+                    const u32 lo = s1 ? x[1] : x[0], hi = s1 ? x[3] : x[2];
+                    const u32 send = s2 ? hi : lo;
+                    term[k] = k ? __shfl_xor_sync(0xffffffffu, send, k) : send;
+                }
+                u32 by[4];
+#pragma unroll
+                for (u32 s2 = 0; s2 < 4; ++s2) {
+                    const bool p1 = b1 != ((s2 & 1u) != 0u), p2 = b2 != ((s2 & 2u) != 0u);
+                    const u32 lo = p1 ? term[1] : term[0], hi = p1 ? term[3] : term[2];
+                    by[s2] = p2 ? hi : lo;
+                }
+#else
 #pragma unroll
                 for (u32 k = 0; k < 4; ++k) {
                     const u32 send = (t ^ k) == 0u ? x[0] : (t ^ k) == 1u ? x[1] : (t ^ k) == 2u ? x[2] : x[3];
@@ -776,6 +1085,7 @@ AMP_INLINE void att_body(const AttParams& p, u8 (*sm_kv)[4096 * ATT_SG], const u
                     const u32 k = s2 ^ t;
                     by[s2] = k == 0u ? term[0] : k == 1u ? term[1] : k == 2u ? term[2] : term[3];
                 }
+#endif
                 const u32 sum = amp_h2_add(amp_h2_add(amp_h2_add(by[0], by[1]), by[2]), by[3]);
                 den[set] = amp_h2_add(den[set], amp_h2_add(sum, h2_swap(sum)));
             }
@@ -806,31 +1116,35 @@ AMP_INLINE void att_body(const AttParams& p, u8 (*sm_kv)[4096 * ATT_SG], const u
                     for (u32 f = 0; f < 4; ++f) step32(acc[m][f], P0, P1, VB[f][0], VB[f][1]);
                 }
             }
+#endif
         }
         __syncthreads();                                        // everybody is done with this stage
         if (s + 2 < NS) {
             if (p.pflags) {
-                if (leader) {
-                    const int i0 = (s + 2) * ATT_SG, i1 = min(KG, i0 + ATT_SG);
-                    for (int tt = i0 >> 1; tt <= (i1 - 1) >> 1; ++tt) amp_wait_not_negative(p.pflags + tt * 16 + (head >> 1), budget);
-                    __threadfence();
+                const int i0 = (s + 2) * ATT_SG, i1 = min(KG, i0 + ATT_SG);
+                const int t0 = max(i0 >> 1, ((i0 - 1) >> 1) + 1), t1 = (i1 - 1) >> 1;
+                if (t0 <= t1) {
+                    if (leader) {
+                        for (int tt = t0; tt <= t1; ++tt) amp_wait_not_negative(p.pflags + tt * 16 + (head >> 1), budget);
+                        fence_acquire();
+                    }
+                    __syncthreads();
                 }
-                __syncthreads();
             }
             issue(s + 2, stage);
         }
     }
     // denominators: padding keys out, reciprocal, to the lanes that hold each row
     const float pad = f16_round((float)(64 * KG - N) * 0.083984375f);
-    float inv_row[MW / 2];
+    u32 inv_row[MW / 2];
 #pragma unroll
     for (u32 set = 0; set < MW / 2; ++set) {
         float lo, hi;
         amp_h2_unpack(den[set], lo, hi);
         const float d = f16_round(lo - pad);
-        inv_row[set] = f16_round(amp_rcp_approx(fmaxf(d, __uint_as_float(0x38820000u))));
+        inv_row[set] = h2_dup(amp_rcp_approx(fmaxf(d, __uint_as_float(0x38820000u))));
     }
-    float inv[MW][2];
+    u32 inv[MW][2];
 #pragma unroll
     for (u32 m = 0; m < MW; ++m)
 #pragma unroll
@@ -844,7 +1158,7 @@ AMP_INLINE void att_body(const AttParams& p, u8 (*sm_kv)[4096 * ATT_SG], const u
 #pragma unroll
         for (u32 r = 0; r < 2; ++r) {
             const bool valid = (int)(grp * 16u + g + 8u * r) < N;
-            const u32 iv = h2_dup(inv[m][r]);
+            const u32 iv = inv[m][r];
 #pragma unroll
             for (u32 fh = 0; fh < 2; ++fh) {
                 const u32 wv = e8w(amp_h2_mul(acc[m][2u * fh][r], iv), amp_h2_mul(acc[m][2u * fh + 1u][r], iv));
@@ -861,30 +1175,42 @@ AMP_INLINE void att_body(const AttParams& p, u8 (*sm_kv)[4096 * ATT_SG], const u
             if ((int)(TPC * y + i) < T) amp_flag_publish(p.oflags + (TPC * y + i) * 32u + head, 0);
     }
 }
-extern "C" __global__ void __launch_bounds__(128, 2) amp_vit_attention_chained(const AttParams p)
+extern "C" __global__ void __launch_bounds__(128, ATT_MINB) amp_vit_attention_chained(const AttParams p)
 {
     __shared__ __align__(128) u8 sm_kv[2][4096 * ATT_SG];      // [stage][group][K 4 x 512 | V 4 x 512]
-    att_body<4>(p, sm_kv, blockIdx.y);
+    u32 head = blockIdx.x, y = blockIdx.y;
+#if ATT_ORD
+    const u32 l = blockIdx.x + gridDim.x * blockIdx.y;
+    head = l / gridDim.y;
+    y = l % gridDim.y;
+#endif
+    att_body<4>(p, sm_kv, head, y);
 }
 extern "C" __global__ void __launch_bounds__(128, 3) amp_vit_attention1t_chained(const AttParams p)
 {
     __shared__ __align__(128) u8 sm_kv[2][4096 * ATT_SG];
-    att_body<2>(p, sm_kv, blockIdx.y);
+    u32 head = blockIdx.x, y = blockIdx.y;
+#if ATT_ORD
+    const u32 l = blockIdx.x + gridDim.x * blockIdx.y;
+    head = l / gridDim.y;
+    y = l % gridDim.y;
+#endif
+    att_body<2>(p, sm_kv, head, y);
 }
 // Either split, chosen on the GPU from the SM count: grid (32, 2 ceil(T / 2)) (manifest 'grid = *2 ='). One tile per CTA
 // when those 32 T CTAs fit in one wave of 2 per SM (1440p and below on the RTX 5090), else NVIDIA's two tiles per CTA
 // (the odd rows of the grid exit at once). Same arithmetic per query either way.
-extern "C" __global__ void __launch_bounds__(128, 2) amp_vit_attention_auto_chained(const AttParams p)
+extern "C" __global__ void __launch_bounds__(128, ATT_MINB) amp_vit_attention_auto_chained(const AttParams p)
 {
     __shared__ __align__(128) u8 sm_kv[2][4096 * ATT_SG];
     u32 sms;
     asm("mov.u32 %0, %%nsmid;" : "=r"(sms));
     const int T = tiles_of(p.d0 * p.d1);
     if (32u * (u32)T <= 2u * sms) {
-        att_body<2>(p, sm_kv, blockIdx.y);
+        att_body<2>(p, sm_kv, blockIdx.x, blockIdx.y);
     } else {
         if (blockIdx.y & 1u) return;
-        att_body<4>(p, sm_kv, blockIdx.y >> 1);
+        att_body<4>(p, sm_kv, blockIdx.x, blockIdx.y >> 1);
     }
 }
 

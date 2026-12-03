@@ -208,7 +208,7 @@ bool DlssNr_Vk::Dispatch(VkCommandBuffer InCmdList, const DlssNrConstants& InCon
                          uint32_t InThreadsY, VkImageView InSource, VkImageView InModel, VkImageView InOriginal,
                          VkImageView InMotion, VkImageView InTarget, VkImageView InKeep, VkImageLayout InSourceLayout,
                          VkImageLayout InMotionLayout, bool finishedColor, uint32_t* immutableSlot,
-                         VkImageLayout InModelLayout)
+                         VkImageLayout InModelLayout, VkImageLayout InOriginalLayout, bool barrierAfter)
 {
     if (!CanRender() || InCmdList == VK_NULL_HANDLE || (finishedColor && !_finishedPipeline))
         return false;
@@ -235,7 +235,7 @@ bool DlssNr_Vk::Dispatch(VkCommandBuffer InCmdList, const DlssNrConstants& InCon
         pipeline = _reapplyPipeline;
     }
 
-    if (InTarget == VK_NULL_HANDLE)
+    if (InTarget == VK_NULL_HANDLE && InKeep == VK_NULL_HANDLE)
     {
         LOG_ERROR("DLSS-NR Vulkan pass: a dispatch with nothing to write");
         return false;
@@ -253,7 +253,7 @@ bool DlssNr_Vk::Dispatch(VkCommandBuffer InCmdList, const DlssNrConstants& InCon
         std::memcpy((char*) _mappedConstantBuffer + offset, &InConstants, sizeof(DlssNrConstants));
 
         WriteDescriptors(_descriptorSets[slot], offset, InSource, InModel, InOriginal, InMotion, InTarget, InKeep,
-                         InSourceLayout, InMotionLayout, InModelLayout);
+                         InSourceLayout, InMotionLayout, InModelLayout, InOriginalLayout);
         if (immutableSlot)
             *immutableSlot = slot;
     }
@@ -268,22 +268,26 @@ bool DlssNr_Vk::Dispatch(VkCommandBuffer InCmdList, const DlssNrConstants& InCon
 
     vkCmdDispatch(InCmdList, groupsX, groupsY, 1);
 
-    // What this dispatch wrote, the next one reads. Left to the caller and it is a race that shows up
-    // as a frame of stale detail rather than as an error, which is the worst kind to chase.
-    VkMemoryBarrier barrier {};
-    barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    if (barrierAfter)
+    {
+        // What this dispatch wrote, the next one reads. Left to the caller and it is a race that shows up
+        // as a frame of stale detail rather than as an error, which is the worst kind to chase.
+        VkMemoryBarrier barrier {};
+        barrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
 
-    vkCmdPipelineBarrier(InCmdList, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
-                         &barrier, 0, nullptr, 0, nullptr);
+        vkCmdPipelineBarrier(InCmdList, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
+                             1, &barrier, 0, nullptr, 0, nullptr);
+    }
 
     return true;
 }
 
 bool DlssNr_Vk::DispatchSpatial(VkCommandBuffer cmd, const DlssNr::Spatial::Constants& constants, VkImageView source,
                                 VkImageView second, VkImageView third, VkImageView target, VkImageView keep,
-                                VkImageLayout sourceLayout, VkImageLayout secondLayout, VkImageLayout thirdLayout)
+                                VkImageLayout sourceLayout, VkImageLayout secondLayout, VkImageLayout thirdLayout,
+                                bool barrierAfter)
 {
     static_assert(sizeof(DlssNr::Spatial::Constants) == sizeof(DlssNrConstants));
     if (!SpatialReady() || cmd == VK_NULL_HANDLE || target == VK_NULL_HANDLE || !CreateDummy(cmd))
@@ -302,11 +306,14 @@ bool DlssNr_Vk::DispatchSpatial(VkCommandBuffer cmd, const DlssNr::Spatial::Cons
                             nullptr);
     vkCmdDispatch(cmd, (constants.width + 7) / 8, (constants.height + 7) / 8, 1);
 
-    VkMemoryBarrier barrier { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &barrier,
-                         0, nullptr, 0, nullptr);
+    if (barrierAfter)
+    {
+        VkMemoryBarrier barrier { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1,
+                             &barrier, 0, nullptr, 0, nullptr);
+    }
     return true;
 }
 
@@ -315,11 +322,7 @@ VkImageInfo DlssNr_Vk::PrepareInput(VkCommandBuffer cmd, const VkImageInfo& next
     if (!nextOutput.Image || !nextOutput.Width || !nextOutput.Height)
         return {};
     const bool resized = nextOutput.Width != _width || nextOutput.Height != _height || nextOutput.Format != _format;
-    if (resized && GetImage() != VK_NULL_HANDLE && vkDeviceWaitIdle(_device) != VK_SUCCESS)
-    {
-        LOG_ERROR("DLSS-NR Vulkan: device did not retire the previous intermediate");
-        return {};
-    }
+    // CreateImageResource retires the previous intermediate through DeferredRelease, avoiding a device stall.
     if (!CreateImageResource(nextOutput.Width, nextOutput.Height, nextOutput.Format,
                              VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                  VK_IMAGE_USAGE_TRANSFER_DST_BIT))
@@ -340,25 +343,29 @@ bool DlssNr_Vk::Dispatch(VkCommandBuffer cmd, const VkImageInfo& colour, const V
     if (!CanRender() || !colour.Image || !output.Image || colour.Image == output.Image)
         return false;
 
-    // Always produce the unmodified frame first. A missing model, retryable failure, or missing
-    // guides must leave the downstream pipeline a valid image. Compute copy needs only SAMPLED
-    // usage on the game's input, unlike a transfer copy.
-    SetImageLayout(cmd, colour.Image, inputLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, colour.SubresourceRange);
-    DlssNrConstants copy {};
-    copy.Mode = DlssNrMode_Downsample;
-    copy.Width = output.Width;
-    copy.Height = output.Height;
-    const bool copied = Dispatch(cmd, copy, output.Width, output.Height, colour.ImageView, VK_NULL_HANDLE,
-                                 VK_NULL_HANDLE, VK_NULL_HANDLE, output.ImageView, VK_NULL_HANDLE);
-    SetImageLayout(cmd, colour.Image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, inputLayout, colour.SubresourceRange);
-    if (!copied)
-        return false;
     if (!_model)
         _model = std::make_unique<DlssNr::ModelVk>(*this);
     const bool ran =
         _model->Evaluate(cmd, colour, depth, motion, output, frame, instance, _physicalDevice, _device, inputLayout);
     if (modelRan)
         *modelRan = ran;
+    if (!ran && !frame.FinishedPicture)
+    {
+        // A missing model, retryable failure, or missing guides must leave the downstream pipeline
+        // a valid image. Compute copy needs only SAMPLED usage on the game's input, unlike a transfer copy.
+        SetImageLayout(cmd, colour.Image, inputLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                       colour.SubresourceRange);
+        DlssNrConstants copy {};
+        copy.Mode = DlssNrMode_Downsample;
+        copy.Width = output.Width;
+        copy.Height = output.Height;
+        const bool copied = Dispatch(cmd, copy, output.Width, output.Height, colour.ImageView, VK_NULL_HANDLE,
+                                     VK_NULL_HANDLE, VK_NULL_HANDLE, output.ImageView, VK_NULL_HANDLE);
+        SetImageLayout(cmd, colour.Image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, inputLayout,
+                       colour.SubresourceRange);
+        if (!copied)
+            return false;
+    }
     return true;
 }
 
