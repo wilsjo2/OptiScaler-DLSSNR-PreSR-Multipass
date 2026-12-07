@@ -159,6 +159,7 @@ struct Settings {
     unsigned maxFps = 0; // Processing cap; 0 follows available capture/GPU cadence.
     unsigned captureBackend = 0; // 0 WGC, 1 DXGI Desktop Duplication (screens only).
     unsigned frameGeneration = 1; // Total multiplier: 1 = off; 2..4 require runtime/hardware support.
+    unsigned frameGenerationBackend = 0; // 0 = DLSS FG (NVIDIA Streamline), 1 = Intel XeFG (XeSS-FG + XeLL).
     // "Pacing and latency" tab.
     // How the output reaches the screen with DLSS FG off: 0 = overlay surface (DirectComposition; the original way),
     // 1 = flip window: a flip-model swapchain on the output window, which NVIDIA's driver Smooth Motion can take.

@@ -82,8 +82,9 @@ void App::ShowPass() {
         ".\r\nKernel options: <family>.<group>=<number>, separated by spaces (families split, vit, prepost).").c_str());
     // Pacing and latency tab: what of its choices cannot take effect with the other settings, said plainly.
     std::wstring pacing;
+    const wchar_t* fgName = value.frameGenerationBackend == FrameGeneration::BackendXeFg ? L"Intel XeFG" : L"DLSS FG";
     if (value.presentMode == 1 && value.frameGeneration > 1)
-        pacing += L"Flip window is not in use while DLSS FG is on: the DLSS FG swapchain presents. ";
+        pacing += std::format(L"Flip window is not in use while {} is on: the {} swapchain presents. ", fgName, fgName);
     if ((value.editSmoothing > 0 || value.motionZeroBias > 0) && !value.estimateMotion)
         pacing += L"Steady edit and Keep still areas still are not in use: Estimate motion is off. ";
     else if (value.editSmoothing > 0) {
@@ -93,7 +94,8 @@ void App::ShowPass() {
         else pacing += L"Steady edit is in use. ";
     }
     if (value.latencyMode == 1 && value.frameGeneration > 1)
-        pacing += L"Low latency with DLSS FG: Reflex and the newest frame are used, but FG still holds one real frame back.";
+        pacing += std::format(L"Low latency with {}: {} and the newest frame are used, but FG still holds one real frame back.",
+            fgName, value.frameGenerationBackend == FrameGeneration::BackendXeFg ? L"XeLL" : L"Reflex");
     SetWindowTextW(Control(PacingNote), pacing.c_str());
 }
 void App::ShowSettings() {
@@ -135,6 +137,8 @@ void App::ShowSettings() {
     check(Nvfp4Swin32, value.nvfp4Swin & 1); check(Nvfp4Swin64, value.nvfp4Swin & 2); check(Nvfp4Swin128, value.nvfp4Swin & 4); check(Nvfp4Swin256, value.nvfp4Swin & 8);
     bits(Nvfp4SplitFfwd, 6, value.nvfp4Split); bits(Nvfp4VitQkv, 3, value.nvfp4Vit); bits(Nvfp4Pre, 2, value.nvfp4PrePost);
     SetWindowTextW(Control(Nvfp4Options), Wide(value.nvfp4Net).c_str());
+    select(FgBackend, std::min(value.frameGenerationBackend, 1u));
+    select(FgMode, std::clamp(value.frameGeneration, 1u, 4u) - 1);
     select(PresentModeBox, std::min(value.presentMode, 1u)); select(LatencyModeBox, std::min(value.latencyMode, 1u));
     text(EditSmoothingBox, value.editSmoothing); text(MotionZeroBiasBox, value.motionZeroBias);
     ShowPass(); // the controls of the pass being edited, and the notes
@@ -172,10 +176,13 @@ void App::CreateControls() {
     Add(L"BUTTON", L"Browse...", WS_TABSTOP, 838, 101, 110, 26, Browse);
     Add(L"BUTTON", L"Start capture", WS_TABSTOP, 16, 143, 135, 30, Start);
     Add(L"BUTTON", L"Stop", WS_TABSTOP, 165, 143, 85, 30, Stop);
-    Add(L"BUTTON", L"Enable NR", BS_AUTOCHECKBOX | WS_TABSTOP, 274, 146, 115, 25, Enabled);
+    Add(L"BUTTON", L"Enable NR", BS_AUTOCHECKBOX | WS_TABSTOP, 264, 146, 94, 25, Enabled);
     SendMessageW(Control(Enabled), BM_SETCHECK, BST_CHECKED, 0);
-    label(L"DLSS FG", 400, 148, 78);
-    Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 486, 145, 90, 160, FgMode);
+    label(L"FG", 364, 148, 22);
+    Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 388, 145, 108, 160, FgBackend);
+    for (auto name : {L"DLSS FG", L"Intel XeFG"}) SendMessageW(Control(FgBackend), CB_ADDSTRING, 0, (LPARAM)name);
+    SendMessageW(Control(FgBackend), CB_SETCURSEL, std::min(settings.frameGenerationBackend, 1u), 0);
+    Add(L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_TABSTOP, 502, 145, 74, 160, FgMode);
     for (auto name : {L"Off", L"2x", L"3x", L"4x"}) SendMessageW(Control(FgMode), CB_ADDSTRING, 0, (LPARAM)name);
     SendMessageW(Control(FgMode), CB_SETCURSEL, settings.frameGeneration - 1, 0);
     label(L"Target FPS (0 = uncapped)", 590, 148, 230);
@@ -366,7 +373,7 @@ void App::CreateControls() {
     Add(L"STATIC", L"Holds the current frame and renders the preset to match on it (all of its passes). Then it tries values of Model intensity, Local structure and Local tone of the pass chosen under \"Edit pass\", and of Detail and Colour strength, until the picture is as close to that preset's as it gets, and leaves the best values in the controls. Skin settings optimisation adds the four skin / environment sliders (switched on) and Highlight guard.\r\n\r\nOther enabled passes keep running as set. Capture must be running.", 0, 506, 482, 410, 134, 0);
     buildingPage = 10;
     // Settings::presentMode, latencyMode, editSmoothing, motionZeroBias. The first takes effect when capture starts.
-    combo(L"Presentation with DLSS FG off (set before Start capture)", PresentModeBox,
+    combo(L"Presentation with FG off (set before Start capture)", PresentModeBox,
           {L"Overlay surface (original)", L"Flip window (for NVIDIA Smooth Motion)"}, std::min(settings.presentMode, 1u), 36, 232);
     combo(L"Pacing", LatencyModeBox, {L"Standard (original)", L"Low latency (each new frame at once)"}, std::min(settings.latencyMode, 1u), 36, 296);
     edit(L"Steady edit (0 = off, up to 0.9)", EditSmoothingBox, settings.editSmoothing, 36, 368);

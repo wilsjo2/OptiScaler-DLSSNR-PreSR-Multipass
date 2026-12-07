@@ -42,6 +42,7 @@ void App::ReadControls() {
     auto checked = [&](int id) { return SendMessageW(Control(id), BM_GETCHECK, 0, 0) == BST_CHECKED; };
     auto choice = [&](int id) { return (unsigned)SendMessageW(Control(id), CB_GETCURSEL, 0, 0); };
     next.captureBackend = choice(Backend);
+    next.frameGenerationBackend = std::min(choice(FgBackend), 1u);
     next.frameGeneration = choice(FgMode) + 1;
     next.presentMode = std::min(choice(PresentModeBox), 1u); next.latencyMode = std::min(choice(LatencyModeBox), 1u);
     next.editSmoothing = number(EditSmoothingBox, 0, .9f); next.motionZeroBias = number(MotionZeroBiasBox, 0, .5f);
@@ -268,7 +269,7 @@ void App::StartCapture() {
         throw std::runtime_error("DXGI captures whole screens. Select a Screen source or choose Windows Graphics Capture.");
     if (worker.joinable()) { SetEvent(stop.value); worker.join(); }
     ResetEvent(stop.value); Settings current; { std::lock_guard lock(mutex); current = settings; }
-    for (int id : {Sources, Refresh, RuntimePath, Browse, Start, Backend, FgMode, PresentModeBox}) EnableWindow(Control(id), FALSE);
+    for (int id : {Sources, Refresh, RuntimePath, Browse, Start, Backend, FgBackend, FgMode, PresentModeBox}) EnableWindow(Control(id), FALSE);
     worker = std::jthread([this, source = sources[selection], current] { Run(source, current); });
 }
 LRESULT App::Message(UINT m, WPARAM w, LPARAM l) {
@@ -279,7 +280,7 @@ LRESULT App::Message(UINT m, WPARAM w, LPARAM l) {
         }
         if (m == StatusMessage) {
             std::lock_guard lock(mutex); SetWindowTextW(Control(Status), status.c_str());
-            if (w) for (int id : {Sources, Refresh, RuntimePath, Browse, Start, Backend, FgMode, PresentModeBox}) EnableWindow(Control(id), TRUE);
+            if (w) for (int id : {Sources, Refresh, RuntimePath, Browse, Start, Backend, FgBackend, FgMode, PresentModeBox}) EnableWindow(Control(id), TRUE);
             char borrow[256]{}; NrPassBorrow::Status(borrow, sizeof(borrow));
             SetWindowTextW(Control(BorrowStatus), Wide(borrow).c_str());
             return 0;
@@ -348,7 +349,7 @@ LRESULT App::Message(UINT m, WPARAM w, LPARAM l) {
                          id == HaloBrightSuppression || id == HaloRadius || id == ReapplyGain || id == EditSmoothingBox || id == MotionZeroBiasBox ||
                          id == Nvfp4Options || (id >= FoveationCenterWidth && id <= FoveationShiftY)) && event == EN_KILLFOCUS) ||
                        ((id == Codec || id == Compare || id == Passes || id == Transfer || id == Upscaler || id == InputColour ||
-                         id == Downscaler || id == Style || id == Preset || id == DebugView || id == Backend || id == FgMode ||
+                         id == Downscaler || id == Style || id == Preset || id == DebugView || id == Backend || id == FgBackend || id == FgMode ||
                          id == BorrowLevel || id == EditInterval || id == PresentModeBox || id == LatencyModeBox || id == CompareModelBox) && event == CBN_SELCHANGE) ||
                        ((id == Enabled || id == MotionMode || id == SeparateSkin || id == PreviewSkin || id == AutoMask ||
                          id == HoldFrame || id == ApplyModel || id == CompareSwap || id == CompareLabels ||
@@ -356,7 +357,7 @@ LRESULT App::Message(UINT m, WPARAM w, LPARAM l) {
                 ReadControls();
                 // Preset: the NVFP4 tab says whether it is in use; the motion and pacing boxes: the pacing tab's note.
                 if (id == Passes || id == FoveationEnabled || id == Preset || id == MotionMode || id == EditSmoothingBox ||
-                    id == MotionZeroBiasBox || id == Transfer || id == FgMode || id == PresentModeBox || id == LatencyModeBox ||
+                    id == MotionZeroBiasBox || id == Transfer || id == FgBackend || id == FgMode || id == PresentModeBox || id == LatencyModeBox ||
                     id == EditInterval) ShowPass();
             }
             return 0;

@@ -51,7 +51,7 @@ add_custom_command(OUTPUT "${MOTION_SHADERS}/SpatialPreview.h"
 target_sources(nr_capture_core PRIVATE "${MOTION_SHADERS}/SpatialPreview.h")
 target_include_directories(nr_capture_core PRIVATE "${MOTION_SHADERS}")
 target_include_directories(nr_capture_core PUBLIC . "${REPO}/OptiScaler" "${REPO}/external/nvngx_dlss_sdk" "${REPO}/external/streamline" "${REPO}/external/nvapi"
-    )
+    "${REPO}/external/xess/inc/xess_fg" "${REPO}/external/xess/inc/xell")
 target_include_directories(nr_capture_core BEFORE PRIVATE adapters)
 # Pass borrowing (NrPassBorrow.cpp) detours nvapi_QueryInterface; only the app and checks install it.
 target_include_directories(nr_capture_core PRIVATE "${REPO}/OptiScaler/include" "${REPO}/OptiScaler/dlssnr")

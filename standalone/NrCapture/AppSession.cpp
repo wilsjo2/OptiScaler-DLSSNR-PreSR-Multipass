@@ -19,16 +19,19 @@ void App::Run(CaptureSource source, Settings initial) {
         Log(source.monitor ? "Starting monitor capture." : "Starting window capture.");
         session = std::make_unique<Session>();
         auto& g = session->gpu;
-        session->processor = std::make_unique<Processor>(g, initial.runtime, initial.frameGeneration > 2);
+        const bool useDlssG = initial.frameGeneration > 1 && initial.frameGenerationBackend == FrameGeneration::BackendDlssG;
+        session->processor = std::make_unique<Processor>(g, initial.runtime, useDlssG && initial.frameGeneration > 2);
         if (initial.frameGeneration > 1) {
-            session->processor->PrepareFrameGeneration();
-            session->fg = std::make_unique<FrameGeneration>(g, std::filesystem::path{}, initial.runtime);
+            if (useDlssG) session->processor->PrepareFrameGeneration();
+            session->fg = std::make_unique<FrameGeneration>(g, std::filesystem::path{}, initial.runtime, initial.frameGenerationBackend);
         }
         session->display = std::make_unique<Presentation>(g, source, window, session->fg.get(), initial.frameGeneration, initial.presentMode);
         session->capture = std::make_unique<Capture>(g, source, initial.captureBackend, initial.ProcessingFps());
         session->capture->SetLowLatency(initial.latencyMode == 1);
-        Log(std::format("Presentation: {}; pacing: {}.", session->fg ? "DLSS FG swapchain" : session->display->FlipWindow() ?
-            "flip window (Smooth Motion can take it)" : "overlay surface", initial.latencyMode == 1 ? "low latency" : "standard"));
+        Log(std::format("Presentation: {}; pacing: {}.",
+            session->fg ? std::format("{} swapchain", session->fg->BackendName()) :
+            session->display->FlipWindow() ? "flip window (Smooth Motion can take it)" : "overlay surface",
+            initial.latencyMode == 1 ? "low latency" : "standard"));
         // Diagnostics: NR_FRAME_LOG=<file.csv> writes one line per processed frame (times in ClockMs, i.e. QPC milliseconds).
         std::FILE* frameLog = nullptr;
         if (wchar_t path[MAX_PATH]{}; GetEnvironmentVariableW(L"NR_FRAME_LOG", path, MAX_PATH) && *path) {
@@ -267,13 +270,13 @@ void App::Run(CaptureSource source, Settings initial) {
                     latencySum / frames, memory.CurrentUsage / 1048576.0, current.estimateMotion ? "estimated" : "zero", current.passes,
                     current.referenceWhiteNits > 0 ? current.referenceWhiteNits : desktopWhite * 80);
                 text += current.maxFps ? std::format(" | target {} / {}x = {:.2f} processing cap", current.maxFps, current.frameGeneration, current.ProcessingFps()) : " | uncapped";
-                text += session->fg ? (initial.presentMode == 1 ? " | DLSS FG swapchain (the flip window applies with DLSS FG off)" : "") :
+                text += session->fg ? (initial.presentMode == 1 ? std::format(" | {} swapchain (the flip window applies with FG off)", session->fg->BackendName()) : "") :
                     session->display->FlipWindow() ? " | flip window" : " | overlay surface";
                 if (current.presentMode != initial.presentMode) text += " (restart capture to change the presentation)";
                 text += lowLatency ? " | low latency" : " | standard pacing";
                 if (session->fg) {
                     const auto presented = session->fg->PresentedFrames();
-                    text += std::format(" | DLSS FG {:.1f} presented fps (synthetic guides)", (presented - reportedPresented) * 1000.0 / (lastFrame - reportAt));
+                    text += std::format(" | {} {:.1f} presented fps (synthetic guides)", session->fg->BackendName(), (presented - reportedPresented) * 1000.0 / (lastFrame - reportAt));
                     text += std::format(" | requested {}x, observed {:.2f}x (driver overrides may apply)", current.frameGeneration, double(presented - reportedPresented) / frames);
                     text += sharedMotion ? " | FG reuses NR motion" : " | FG estimates output motion";
                     reportedPresented = presented;

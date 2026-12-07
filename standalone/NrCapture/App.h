@@ -21,7 +21,7 @@ enum Id { Sources = 100, Refresh, RuntimePath, Browse, Enabled, Strength, Intens
     EnvironmentColour, SeparateSkin, PreviewSkin, InputColour, FpsLimit,
     Tabs, EditPass, InheritPass, UnlockPasses, Style, Preset, AutoMask, HighlightGuard,
     Downscaler, HoldFrame, ApplyModel, DebugView, CompareSplit, CompareZoom, CompareSwap,
-    CompareLabels, LabelScale, PassNote, Backend, FgMode, PeakBrightness, BlackLevel, PeakSlider, BlackSlider,
+    CompareLabels, LabelScale, PassNote, Backend, FgBackend, FgMode, PeakBrightness, BlackLevel, PeakSlider, BlackSlider,
     HaloSuppression, HaloBrightSuppression, HaloRadius,
     ResolutionPass, InheritResolution, ResolutionNote, FoveationPass, InheritFoveation,
     FoveationEnabled, FoveationCenterWidth, FoveationCenterHeight, FoveationWorkWidth, FoveationWorkHeight,

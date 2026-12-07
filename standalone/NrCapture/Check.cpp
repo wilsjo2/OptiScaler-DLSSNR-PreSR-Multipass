@@ -21,7 +21,7 @@ namespace nr {
 void ResidualCheck(const std::filesystem::path& runtime);
 void ResizeCheck();
 void LoggingCheck();
-void FrameGenerationCheck(const std::filesystem::path& plugins, const std::filesystem::path& nrRuntime, bool relocatePlugin);
+void FrameGenerationCheck(const std::filesystem::path& plugins, const std::filesystem::path& nrRuntime, bool relocatePlugin, unsigned backend = 0);
 void CaptureQueueCheck();
 void CaptureCheck(Settings settings, UINT width, UINT height, unsigned frames);
 void MonitorCheck(Settings settings);
@@ -532,6 +532,7 @@ int wmain(int argc, wchar_t** argv) {
     winrt::init_apartment(winrt::apartment_type::multi_threaded);
     try {
         nr::Settings settings; UINT width = 1920, height = 1080, frames = 20; std::filesystem::path image, fgPlugins, depthOutput, passResolutionOutput; std::wstring window;
+        unsigned fgBackend = 0;
         bool depthCheck = false, passResolutionCheck = false, performanceMoving = false;
         unsigned performanceModes = 15;
         bool capture = false, monitor = false, lifecycle = false, motion = false, displayInfo = false, appearance = false, alignment = false, history = false, pacing = false, quality = false, features = false, performance = false, captureQueue = false, residual = false, logging = false, resizeCheck = false;
@@ -598,6 +599,7 @@ int wmain(int argc, wchar_t** argv) {
             else if (key == L"--pass-resolution-check") passResolutionCheck = std::stoul(argv[++i]) != 0;
             else if (key == L"--pass-resolution-output") passResolutionOutput = argv[++i];
             else if (key == L"--fg-check") fgPlugins = argv[++i];
+            else if (key == L"--xefg-check") { fgPlugins = argv[++i]; fgBackend = 1; }
             else if (key == L"--capture-queue-check") captureQueue = std::stoul(argv[++i]) != 0;
             else if (key == L"--performance-check") performance = std::stoul(argv[++i]) != 0;
             else if (key == L"--performance-modes") performanceModes = std::stoul(argv[++i]);
@@ -652,7 +654,7 @@ int wmain(int argc, wchar_t** argv) {
             // Restart in the same process: NGX may retain callbacks across shutdown.
             for (unsigned cycle = 0; cycle < (lifecycle ? 3u : 1u); ++cycle) {
                 std::cout << "FG session " << cycle + 1 << '\n' << std::flush;
-                nr::FrameGenerationCheck(fgPlugins, settings.runtime, lifecycle);
+                nr::FrameGenerationCheck(fgPlugins, settings.runtime, lifecycle, fgBackend);
             }
             return 0;
         }

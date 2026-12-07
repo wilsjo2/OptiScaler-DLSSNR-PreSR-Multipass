@@ -10,7 +10,7 @@
 #include <cmath>
 namespace nr {
 void FrameGenerationPresentCheck(Gpu& gpu, FrameGeneration& fg, Processor* processor);
-void FrameGenerationCheck(const std::filesystem::path& plugins, const std::filesystem::path& nrRuntime, bool relocatePlugin) {
+void FrameGenerationCheck(const std::filesystem::path& plugins, const std::filesystem::path& nrRuntime, bool relocatePlugin, unsigned backend) {
     struct PluginRelocation {
         void* base = nullptr; SIZE_T size = 0;
         ~PluginRelocation() {
@@ -20,7 +20,7 @@ void FrameGenerationCheck(const std::filesystem::path& plugins, const std::files
                 std::cout << "Reserved unloaded Streamline plugin range for restart stress\n" << std::flush;
         }
     } relocation;
-    Settings settings; settings.maxFps = 120;
+    Settings settings; settings.maxFps = 120; settings.frameGenerationBackend = backend;
     for (unsigned multiplier = 1; multiplier <= 4; ++multiplier) {
         settings.frameGeneration = multiplier;
         if (std::abs(settings.ProcessingFps() - 120.0 / multiplier) > 1e-9) throw std::runtime_error("FG limiter division failed.");
@@ -33,16 +33,16 @@ void FrameGenerationCheck(const std::filesystem::path& plugins, const std::files
     if (settings.ProcessingFps() != 0 || !pacer.Due(settings.ProcessingFps(),0)) throw std::runtime_error("FG uncapped mode failed.");
     const auto ini = std::filesystem::temp_directory_path() / std::format(L"fg-check-{}.ini",GetCurrentProcessId());
     SaveSettings(settings,ini); const auto loaded = LoadSettings(ini); std::filesystem::remove(ini);
-    if (loaded.frameGeneration != 3) throw std::runtime_error("FG setting persistence failed.");
+    if (loaded.frameGeneration != 3 || loaded.frameGenerationBackend != backend) throw std::runtime_error("FG setting persistence failed.");
     std::cout << "PASS output-target division: 120/2=60, 120/3=40, 120/4=30; fractional rates, uncapped and persistence\n" << std::flush;
     Gpu gpu;
     // Match the application's NGX-first initialization and reverse teardown order.
     std::unique_ptr<FrameGeneration> frameGeneration;
     std::unique_ptr<Processor> processor;
-    if (!nrRuntime.empty()) processor = std::make_unique<Processor>(gpu,nrRuntime,true);
-    frameGeneration = std::make_unique<FrameGeneration>(gpu,plugins,nrRuntime);
+    if (!nrRuntime.empty()) processor = std::make_unique<Processor>(gpu,nrRuntime,backend == FrameGeneration::BackendDlssG);
+    frameGeneration = std::make_unique<FrameGeneration>(gpu,plugins,nrRuntime,backend);
     auto& fg = *frameGeneration;
-    if (relocatePlugin) {
+    if (relocatePlugin && backend == FrameGeneration::BackendDlssG) {
         auto getFunction = reinterpret_cast<PFun_slGetFeatureFunction*>(GetProcAddress(GetModuleHandleW(L"sl.interposer.dll"), "slGetFeatureFunction"));
         void* address = nullptr; HMODULE common = nullptr;
         if (!getFunction || getFunction(sl::kFeatureCommon, "slSetTagForFrame", address) != sl::Result::eOk ||
@@ -54,7 +54,7 @@ void FrameGenerationCheck(const std::filesystem::path& plugins, const std::files
         relocation.base = base;
         relocation.size = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew)->OptionalHeader.SizeOfImage;
     }
-    std::cout << std::format("PASS Streamline/Reflex initialization; native runtime reports maximum {}x\n",fg.MaximumMultiplier()) << std::flush;
+    std::cout << std::format("PASS {} initialization; native runtime reports maximum {}x\n",fg.BackendName(),fg.MaximumMultiplier()) << std::flush;
     if (!nrRuntime.empty()) {
         processor->Resize(1280,720,settings);
         std::cout << "PASS NR feature creation alongside Streamline\n" << std::flush;

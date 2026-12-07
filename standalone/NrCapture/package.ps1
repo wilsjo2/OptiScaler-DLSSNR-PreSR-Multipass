@@ -3,6 +3,7 @@ param(
     [string]$Runtime,
     [string]$DlssRuntime = "$PSScriptRoot/runtime/nvngx_dlss.dll",
     [string]$FrameGenerationRuntime = "$PSScriptRoot/runtime/streamline",
+    [string]$XeFgRuntime = "$PSScriptRoot/../../external/xess/bin",
     [string]$Nvfp4Assets = "$PSScriptRoot/runtime/nvfp4",
     [string]$BuildDirectory = "$PSScriptRoot/out"
 )
@@ -19,6 +20,12 @@ $fgFiles = @('sl.interposer.dll', 'sl.common.dll', 'sl.dlss_g.dll', 'sl.reflex.d
 foreach ($file in $fgFiles) {
     if (!(Test-Path -LiteralPath (Join-Path $FrameGenerationRuntime $file) -PathType Leaf)) {
         throw "Missing frame-generation distribution file: $file"
+    }
+}
+$xefgFiles = @('libxess_fg.dll', 'libxell.dll')
+foreach ($file in $xefgFiles) {
+    if (!(Test-Path -LiteralPath (Join-Path $XeFgRuntime $file) -PathType Leaf)) {
+        throw "Missing Intel XeFG distribution file: $file"
     }
 }
 $binary = Join-Path $BuildDirectory 'Release/display_filter.exe'
@@ -75,6 +82,17 @@ foreach ($file in $fgFiles) {
     $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
     if ((Get-FileHash -LiteralPath $copied -Algorithm SHA256).Hash -ne $hash) { throw "FG runtime hash mismatch: $file" }
     $fgHashes[$file] = $hash
+}
+$xefgDestination = Join-Path $target 'runtime/xess'
+New-Item -ItemType Directory -Path $xefgDestination -Force | Out-Null
+$xefgHashes = [ordered]@{}
+foreach ($file in $xefgFiles) {
+    $source = Join-Path $XeFgRuntime $file
+    $copied = Join-Path $xefgDestination $file
+    Copy-Same $source $copied
+    $hash = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+    if ((Get-FileHash -LiteralPath $copied -Algorithm SHA256).Hash -ne $hash) { throw "Intel XeFG runtime hash mismatch: $file" }
+    $xefgHashes[$file] = $hash
 }
 # Native NR kernels and model weights when packaging the model pack.
 $nvfp4Hashes = $null
@@ -184,6 +202,7 @@ if ($Nvfp4Assets -and (Test-Path -LiteralPath (Join-Path $Nvfp4Assets 'ffn_v2.cu
     runtimeSha256 = $runtimeHash
     dlssRuntimeSha256 = $dlssHash
     frameGenerationRuntimeSha256 = $fgHashes
+    xefgRuntimeSha256 = $xefgHashes
     nvfp4AssetsSha256 = $nvfp4Hashes
     gameFilesChanged = $false
     multiplayerVerified = $false

@@ -153,6 +153,7 @@ Settings LoadSettings(const std::filesystem::path& settingsFile) {
     s.maxFps = (unsigned)number(L"MaxFps", 0, 0, 360);
     s.captureBackend = (unsigned)number(L"CaptureBackend", 0, 0, 1);
     s.frameGeneration = (unsigned)number(L"FrameGeneration", 1, 1, 4);
+    s.frameGenerationBackend = (unsigned)number(L"FrameGenerationBackend", 0, 0, 1);
     s.presentMode = (unsigned)number(L"PresentMode", 0, 0, 1);
     s.latencyMode = (unsigned)number(L"LatencyMode", 0, 0, 1);
     s.editSmoothing = number(L"EditSmoothing", 0, 0, .9f);
@@ -260,6 +261,7 @@ void SaveSettings(const Settings& s, const std::filesystem::path& settingsFile) 
     write(L"MaxFps", std::to_wstring(s.maxFps));
     write(L"CaptureBackend", std::to_wstring(s.captureBackend));
     write(L"FrameGeneration", std::to_wstring(s.frameGeneration));
+    write(L"FrameGenerationBackend", std::to_wstring(s.frameGenerationBackend));
     write(L"PresentMode", std::to_wstring(s.presentMode));
     write(L"LatencyMode", std::to_wstring(s.latencyMode));
     write(L"EditSmoothing", std::to_wstring(s.editSmoothing));

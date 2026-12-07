@@ -91,9 +91,17 @@ void FrameGenerationPresentCheck(Gpu& gpu, FrameGeneration& fg, Processor* proce
             fg.Quiesce(chain.Get());
         }
         const auto presented=fg.PresentedFrames()-presentsBefore;
-        std::cout<<std::format("PASS hidden swapchain lifecycle; {} real submissions, {} reported presents\n",submitted,presented);
-        if (presented<=submitted)
-            throw std::runtime_error("Frame generation failed: no additional presents observed. Inspect the runtime log for suppression reasons.");
+        const auto interpolated=fg.InterpolatedFrames();
+        if (fg.Backend()==FrameGeneration::BackendXeFg) {
+            std::cout<<std::format("PASS hidden swapchain lifecycle; {} real submissions, {} reported presents, {} interpolated frames\n",
+                submitted,presented,interpolated);
+            if (presented<=submitted && interpolated<submitted/2)
+                throw std::runtime_error("Intel XeFG failed: insufficient interpolated frames observed. Inspect capture.log for details.");
+        } else {
+            std::cout<<std::format("PASS hidden swapchain lifecycle; {} real submissions, {} reported presents\n",submitted,presented);
+            if (presented<=submitted)
+                throw std::runtime_error("Frame generation failed: no additional presents observed. Inspect the runtime log for suppression reasons.");
+        }
         std::cout<<"NOT VERIFIED physical scanout or generated-frame image quality\n"<<std::flush;
         if (processor) std::cout<<"PASS two NR passes + private DLSS + FG, shared/fallback motion, 60/80/100% model resize, style rebuild, pause/resume and bilinear switch\n"<<std::flush;
     } catch (...) {
