@@ -175,10 +175,8 @@ AMP_INLINE void dec_red_add_h2_v4(u32* p, u32 x, u32 y, u32 z, u32 w)
     asm volatile("red.relaxed.gpu.global.v4.f16x2.add.noftz [%0], {%1, %2, %3, %4};"
                  :: "l"((u64)p), "r"(x), "r"(y), "r"(z), "r"(w) : "memory");
 #else
-    amp_red_add_h2(p + 0, x);
-    amp_red_add_h2(p + 1, y);
-    amp_red_add_h2(p + 2, z);
-    amp_red_add_h2(p + 3, w);
+    const amp_v4 v = amp_load_cg(p);
+    stg16((u8*)p, amp_v4{amp_h2_add(v.x, x), amp_h2_add(v.y, y), amp_h2_add(v.z, z), amp_h2_add(v.w, w)});
 #endif
 }
 

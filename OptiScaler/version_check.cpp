@@ -41,15 +41,15 @@ std::optional<feature_version> ParseReleaseTag(std::string_view tag)
 
     tag.remove_prefix(1);
     feature_version version;
-    for (auto* part : { &version.major, &version.minor, &version.patch })
+    for (auto* part : { &version.major, &version.minor, &version.patch, &version.reserved })
     {
         const char* end = tag.data() + tag.size();
         const auto [next, error] = std::from_chars(tag.data(), end, *part);
         if (error != std::errc {})
             return std::nullopt;
-        if (part == &version.patch)
-            return next == end ? std::optional(version) : std::nullopt;
-        if (next == end || *next != '.')
+        if (next == end)
+            return (part == &version.patch || part == &version.reserved) ? std::optional(version) : std::nullopt;
+        if (part == &version.reserved || *next != '.')
             return std::nullopt;
         tag.remove_prefix(next - tag.data() + 1);
     }

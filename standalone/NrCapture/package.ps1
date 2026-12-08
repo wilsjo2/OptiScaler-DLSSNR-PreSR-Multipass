@@ -1,5 +1,6 @@
 param(
     [Parameter(Mandatory)][string]$Destination,
+    [string]$Version = 'v0.10.3.1',
     [string]$Runtime,
     [string]$DlssRuntime = "$PSScriptRoot/runtime/nvngx_dlss.dll",
     [string]$FrameGenerationRuntime = "$PSScriptRoot/runtime/streamline",
@@ -8,6 +9,7 @@ param(
     [string]$BuildDirectory = "$PSScriptRoot/out"
 )
 $ErrorActionPreference = 'Stop'
+$XeFgRuntime = [IO.Path]::GetFullPath($XeFgRuntime)
 # Copies unless the destination already holds the same bytes (a running Display Filter keeps its DLLs locked).
 function Copy-Same([string]$source, [string]$copied) {
     if ((Test-Path -LiteralPath $copied -PathType Leaf) -and (Get-FileHash -LiteralPath $copied -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash) { return }
@@ -197,6 +199,7 @@ if ($Nvfp4Assets -and (Test-Path -LiteralPath (Join-Path $Nvfp4Assets 'ffn_v2.cu
 }
 [ordered]@{
     application = 'Display Filter screen and window overlay'
+    version = $Version
     created = (Get-Date).ToString('o')
     executableSha256 = (Get-FileHash -LiteralPath (Join-Path $target 'display_filter.exe') -Algorithm SHA256).Hash
     runtimeSha256 = $runtimeHash

@@ -162,15 +162,16 @@ AMP_INLINE u32 e8w(u32 lo, u32 hi) { return amp_h2x2_to_e4m3x4(lo, hi); }
 #else
 AMP_INLINE u32 e8w(u32 lo, u32 hi) { return amp_h2x2_to_e4m3x4_fast(lo, hi); }
 #endif
-// split-K f16x2 global merge: 128-bit vector reduction on sm_90+ (sm_120), scalar on sm_86 / sm_89
+// split-K f16x2 global merge: 128-bit vector reduction on sm_90+ (sm_120); software merge on sm_86 / sm_89
+// (z quarters are strictly serialized behind p.p4[idx], so load-add-store is race-free and avoids red...f16x2)
 AMP_INLINE void red_add_h2_v4(u32* cell, u32 a0, u32 a1, u32 b0, u32 b1)
 {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("red.relaxed.gpu.global.v4.f16x2.add.noftz [%0], {%1, %2, %3, %4};"
                  :: "l"((u64)cell), "r"(a0), "r"(a1), "r"(b0), "r"(b1) : "memory");
 #else
-    amp_red_add_h2(cell + 0, a0); amp_red_add_h2(cell + 1, a1);
-    amp_red_add_h2(cell + 2, b0); amp_red_add_h2(cell + 3, b1);
+    const amp_v4 v = amp_load_cg(cell);
+    st_v4((u8*)cell, amp_h2_add(v.x, a0), amp_h2_add(v.y, a1), amp_h2_add(v.z, b0), amp_h2_add(v.w, b1));
 #endif
 }
 // Lab timing switches (WRONG numbers, never shipped): AMP_TIME_NOADEC (activation A fragments), AMP_TIME_NOWDEC (weight
@@ -384,7 +385,7 @@ AMP_INLINE void gemm_loop(u32 (&acc)[4][2 * NP][2], u8* sm, const u8* src, u32 g
     gemm_loop_nw<4, NP, 4, GEMM_NS, 2>(acc, sm, src, gstride, tile, G, stages, wb, kstride, wait, tid, th, lane, leader);
 }
 
-AMP_INLINE void fence_acquire() { asm volatile("fence.acquire.gpu;" ::: "memory"); }
+AMP_INLINE void fence_acquire() { asm volatile("fence.acq_rel.gpu;" ::: "memory"); }
 AMP_INLINE void wait_flag(const int* f, int& budget)
 {
     amp_wait_not_negative(f, budget);

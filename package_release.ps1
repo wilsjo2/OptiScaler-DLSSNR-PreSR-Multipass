@@ -18,7 +18,7 @@ if ((Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath $zip)) {
 }
 
 # Keep custom package labels usable without treating them as public update versions.
-$updateTag = if ($Version -cmatch '^(v[0-9]+\.[0-9]+\.[0-9]+)(?:-rtx40-mfg)?$') { $Matches[1] } else { '' }
+$updateTag = if ($Version -cmatch '^(v[0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)(?:-rtx40-mfg)?$') { $Matches[1] } else { '' }
 if (-not $SkipBuild) {
     $msbuild = (Get-Command MSBuild.exe -ErrorAction SilentlyContinue).Source
     if (-not $msbuild) {

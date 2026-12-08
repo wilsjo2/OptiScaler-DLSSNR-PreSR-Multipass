@@ -73,7 +73,7 @@ NR_INLINE int flag_load(const int* flag)
     return value;
 }
 NR_INLINE void flag_publish(int* flag, int value) { asm volatile("st.release.gpu.global.s32 [%0], %1;" :: "l"((u64)flag), "r"(value) : "memory"); }
-NR_INLINE void fence_acquire() { asm volatile("fence.acquire.gpu;" ::: "memory"); }
+NR_INLINE void fence_acquire() { asm volatile("fence.acq_rel.gpu;" ::: "memory"); }
 NR_INLINE void nap() { asm volatile("nanosleep.u32 64;" ::: "memory"); }
 NR_INLINE void wait_at_least(const int* flag, int value, int& budget)
 {
