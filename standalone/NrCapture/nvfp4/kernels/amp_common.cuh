@@ -449,6 +449,12 @@ AMP_INLINE u32 amp_load_cg32(const void* p)
     asm volatile("ld.weak.global.cg.u32 %0, [%1];" : "=r"(v) : "l"((u64)p) : "memory");
     return v;
 }
+AMP_INLINE float amp_load_cg_f32(const float* p)
+{
+    float v;
+    asm volatile("ld.weak.global.cg.f32 %0, [%1];" : "=f"(v) : "l"((u64)p) : "memory");
+    return v;
+}
 AMP_INLINE amp_v4 amp_load_nc(const void* p)
 {
     amp_v4 v;
