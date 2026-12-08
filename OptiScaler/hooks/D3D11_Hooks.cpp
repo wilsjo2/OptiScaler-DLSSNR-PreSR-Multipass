@@ -7,6 +7,7 @@
 #include <proxies/KernelBase_Proxy.h>
 
 #include <wrapped/wrapped_swapchain.h>
+#include <with_dx12/dx11_with_dx12_sc.h>
 
 #include <resource_tracking/ResTrack_dx11.h>
 
@@ -477,13 +478,20 @@ static HRESULT hkD3D11CreateDeviceAndSwapChain(IDXGIAdapter* pAdapter, D3D_DRIVE
         HookToDeviceLocal(*ppDevice);
     }
 
-    // Factory hooks wrap it already, they don't make other windows' swapchains current
+    // Factory hooks wrap it already (WrappedIDXGISwapChain4 or Dx11wDx12SC), they don't make other windows' swapchains
+    // current
     WrappedIDXGISwapChain4* wrapped = nullptr;
+    Dx11wDx12SC* dx11wDx12 = nullptr;
     if (SUCCEEDED(result) && ppSwapChain != nullptr && *ppSwapChain != nullptr &&
-        (*ppSwapChain)->QueryInterface(IID_PPV_ARGS(&wrapped)) == S_OK)
+        ((*ppSwapChain)->QueryInterface(IID_PPV_ARGS(&wrapped)) == S_OK ||
+         (*ppSwapChain)->QueryInterface(IID_PPV_ARGS(&dx11wDx12)) == S_OK))
     {
-        LOG_DEBUG("Swapchain is wrapped by the factory hooks");
-        wrapped->Release();
+        LOG_DEBUG("Swapchain is wrapped by the factory hooks ({})",
+                  dx11wDx12 != nullptr ? "Dx11wDx12SC" : "WrappedIDXGISwapChain4");
+        if (wrapped != nullptr)
+            wrapped->Release();
+        if (dx11wDx12 != nullptr)
+            dx11wDx12->Release();
     }
     else if (SUCCEEDED(result) && pSwapChainDesc != nullptr && ppSwapChain != nullptr && *ppSwapChain != nullptr &&
              ppDevice != nullptr && *ppDevice != nullptr)
