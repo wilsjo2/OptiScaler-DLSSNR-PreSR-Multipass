@@ -431,6 +431,8 @@ HRESULT STDMETHODCALLTYPE Dx11wDx12SC::Present(UINT SyncInterval, UINT Flags)
     if (State::Instance().currentSwapchain == this)
         State::Instance().frameCount++;
 
+    _PublishSwapchainDesc();
+
     const bool dx11HudfixPresent = Config::Instance()->FGHUDFix.value_or_default() &&
                                    State::Instance().activeFgInput == FGInput::Upscaler &&
                                    State::Instance().swapchainInteropApi == SwapchainInteropApi::Dx11wDx12;
@@ -1513,6 +1515,33 @@ void Dx11wDx12SC::_RefreshCachedSwapchainDesc()
     _bufferCount = ResolveBufferCount(_real, _real1);
     _bufferFormat = ResolveBufferFormat(_real, _real1);
     _currentFakeIndex = _bufferCount > 0 ? _currentFakeIndex % _bufferCount : 0;
+
+    _PublishSwapchainDesc();
+}
+
+void Dx11wDx12SC::_PublishSwapchainDesc()
+{
+    auto& state = State::Instance();
+
+    if (state.currentSwapchain != this || _fgSwapChain == nullptr)
+        return;
+
+    DXGI_SWAP_CHAIN_DESC desc {};
+    if (FAILED(_fgSwapChain->GetDesc(&desc)))
+        return;
+
+    auto& current = state.currentSwapchainDesc;
+
+    if (current.BufferDesc.Width != desc.BufferDesc.Width || current.BufferDesc.Height != desc.BufferDesc.Height ||
+        current.BufferDesc.Format != desc.BufferDesc.Format)
+    {
+        LOG_INFO("Dx11wDx12SC: current swapchain desc {}x{} format {} -> {}x{} format {}", current.BufferDesc.Width,
+                 current.BufferDesc.Height, (UINT) current.BufferDesc.Format, desc.BufferDesc.Width,
+                 desc.BufferDesc.Height, (UINT) desc.BufferDesc.Format);
+    }
+
+    desc.OutputWindow = _handle != nullptr ? _handle : current.OutputWindow;
+    current = desc;
 }
 
 // D3D11 always renders to buffer 0, the runtime rotates the buffers
