@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)][string]$Destination,
-    [string]$Version = 'v0.10.3.2',
+    [string]$Version = 'v0.10.3.3',
     [string]$Runtime,
     [string]$DlssRuntime = "$PSScriptRoot/runtime/nvngx_dlss.dll",
     [string]$FrameGenerationRuntime = "$PSScriptRoot/runtime/streamline",

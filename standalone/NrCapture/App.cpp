@@ -385,13 +385,13 @@ int App::Main(HINSTANCE instance) {
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     if (!RegisterClassW(&wc)) Check(HRESULT_FROM_WIN32(GetLastError()), "Control window class");
     InstallPassBorrow(); // Before any NR runtime resolves NvAPI; failure only disables borrowing (see its status).
-    window = CreateWindowW(wc.lpszClassName, L"Display Filter v0.10.3.2 - screen and window overlay", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+    window = CreateWindowW(wc.lpszClassName, L"Display Filter v0.10.3.3 - screen and window overlay", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
         CW_USEDEFAULT, CW_USEDEFAULT, 986, 785, nullptr, nullptr, instance, this);
     if (!window) Check(HRESULT_FROM_WIN32(GetLastError()), "Control window");
     if (!RegisterHotKey(window, 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_END))
         throw std::runtime_error("Ctrl+Alt+End is already reserved. Close the other application using it, then retry.");
     ShowWindow(window, SW_SHOWDEFAULT);
-    Log("Display Filter v0.10.3.2 controls ready.");
+    Log("Display Filter v0.10.3.3 controls ready.");
     MSG message{};
     while (GetMessageW(&message, nullptr, 0, 0) > 0)
         if (!IsDialogMessageW(window, &message)) { TranslateMessage(&message); DispatchMessageW(&message); }
