@@ -15,7 +15,12 @@
 #include <shaders/menu_blur/MenuBlur_Dx11.h>
 #include <shaders/menu_blur/MenuBlur_Dx12.h>
 
+#include <mutex>
+
 // menu
+// Serializes ImGui/overlay rendering and render-target cleanup across Present threads
+static std::recursive_mutex g_menuDxMutex;
+static thread_local bool t_inMenuDxPresent = false;
 // Sized for the largest swapchain DXGI allows, the menu can draw on chains created by other layers
 static int const NUM_BACK_BUFFERS = 16; // DXGI_MAX_SWAP_CHAIN_BUFFERS
 static int const SRV_HEAP_SIZE = 64;
@@ -718,6 +723,8 @@ void MenuOverlayDx::CleanupRenderTarget(bool clearQueue, HWND hWnd)
         fg->Deactivate();
     }
 
+    std::lock_guard<std::recursive_mutex> lock(g_menuDxMutex);
+
     if (_dx11Device)
         CleanupRenderTargetDx11(false);
     else
@@ -727,6 +734,21 @@ void MenuOverlayDx::CleanupRenderTarget(bool clearQueue, HWND hWnd)
 void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT Flags,
                             const DXGI_PRESENT_PARAMETERS* pPresentParameters, IUnknown* pDevice, HWND hWnd, bool isUWP)
 {
+    // ImGui and the DX11/DX12 overlay state are not reentrant or thread-safe. Skip menu rendering on
+    // nested/concurrent Presents (or while cleanup holds the lock) so the real Present still runs without blocking.
+    if (t_inMenuDxPresent)
+        return;
+
+    std::unique_lock<std::recursive_mutex> menuLock(g_menuDxMutex, std::try_to_lock);
+    if (!menuLock.owns_lock())
+        return;
+
+    t_inMenuDxPresent = true;
+    struct PresentScope
+    {
+        ~PresentScope() { t_inMenuDxPresent = false; }
+    } presentScope;
+
     if (!Config::Instance()->OverlayMenu.value_or_default())
     {
         MenuOverlayBase::Present();
@@ -842,4 +864,8 @@ void MenuOverlayDx::Present(IDXGISwapChain* pSwapChain, UINT SyncInterval, UINT 
         device12->Release();
 }
 
-void MenuOverlayDx::ApplyThemeStyle() { MenuOverlayBase::ApplyThemeStyle(); }
+void MenuOverlayDx::ApplyThemeStyle()
+{
+    std::lock_guard<std::recursive_mutex> lock(g_menuDxMutex);
+    MenuOverlayBase::ApplyThemeStyle();
+}
